@@ -40,6 +40,9 @@ class MainActivity : Activity() {
     private lateinit var selectedLabel: TextView
     private lateinit var composer: EditText
     private lateinit var status: TextView
+    private lateinit var diagnosticsPanel: LinearLayout
+    private lateinit var diagnosticsText: TextView
+    private val diagnosticLines = java.util.concurrent.ConcurrentLinkedDeque<String>()
     private var wifiP2pManager: WifiP2pManager? = null
     private var channel: WifiP2pManager.Channel? = null
     private var receiver: BroadcastReceiver? = null
@@ -51,6 +54,7 @@ class MainActivity : Activity() {
     @Volatile private var isClosing = false
 
     private val peerListListener = WifiP2pManager.PeerListListener { list ->
+        logEvent("INFO", "Peer scan result: \${list.deviceList.size} device(s)")
         peers.clear()
         list.deviceList.forEach { device -> peers[device.deviceAddress] = device }
         renderPeers()
@@ -58,6 +62,7 @@ class MainActivity : Activity() {
     }
 
     private val connectionListener = WifiP2pManager.ConnectionInfoListener { info ->
+        logEvent("INFO", "P2P state: groupFormed=\${info.groupFormed}, groupOwner=\${info.isGroupOwner}")
         if (info.groupFormed) {
             runOnUiThread {
                 status.text = if (info.isGroupOwner) "Connected · starting direct message link…"
@@ -109,6 +114,7 @@ class MainActivity : Activity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        logEvent("INFO", "Activity created")
         super.onCreate(savedInstanceState)
         store = RelayStore(this)
         nodeId = getSharedPreferences("offgrid", MODE_PRIVATE).getString("node_id", null)
@@ -149,6 +155,26 @@ class MainActivity : Activity() {
         root.addView(label("NEARBY DEVICES", 11f, muted, true))
         status = label("Starting nearby discovery…", 13f, muted)
         root.addView(status.apply { setPadding(0, dp(8), 0, dp(10)) })
+        val logsToggle = Button(this).apply {
+            text = "Show diagnostic logs"; isAllCaps = false
+            setOnClickListener {
+                diagnosticsPanel.visibility = if (diagnosticsPanel.visibility == android.view.View.VISIBLE) android.view.View.GONE else android.view.View.VISIBLE
+                text = if (diagnosticsPanel.visibility == android.view.View.VISIBLE) "Hide diagnostic logs" else "Show diagnostic logs"
+            }
+        }
+        root.addView(logsToggle, LinearLayout.LayoutParams(-1, dp(42)))
+        diagnosticsText = label("Diagnostic console ready", 11f, muted)
+        diagnosticsPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = android.view.View.GONE
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(Color.rgb(247,247,247)); cornerRadius = dp(10).toFloat()
+            }
+        }
+        val diagnosticScroll = ScrollView(this).apply { addView(diagnosticsText) }
+        diagnosticsPanel.addView(diagnosticScroll, LinearLayout.LayoutParams(-1, dp(150)))
+        root.addView(diagnosticsPanel, LinearLayout.LayoutParams(-1, dp(165)).apply { topMargin = dp(6) })
         deviceList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(deviceList)
         selectedLabel = label("Select a nearby device to start", 13f, muted)
@@ -177,12 +203,24 @@ class MainActivity : Activity() {
         setContentView(root)
     }
 
+    private fun logEvent(level: String, message: String) {
+        val safeMessage = message.replace("\n", " ").take(240)
+        val entry = "\${java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US).format(java.util.Date())} [$level] $safeMessage"
+        diagnosticLines.addLast(entry)
+        while (diagnosticLines.size > 160) diagnosticLines.pollFirst()
+        if (::diagnosticsText.isInitialized) runOnUiThread {
+            diagnosticsText.text = diagnosticLines.joinToString("\n")
+        }
+        android.util.Log.println(if (level == "ERROR") android.util.Log.ERROR else android.util.Log.INFO, "OFFGRID", safeMessage)
+    }
+
     private fun requiredPermissions(): Array<String> =
         if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
         else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
 
     private fun startDiscoveryWhenAllowed() {
         val missing = requiredPermissions().filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        logEvent("INFO", "Permission check: missing=\${missing.size}")
         if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 41) else startDiscovery()
     }
 
@@ -210,9 +248,10 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(p2pReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
         else registerReceiver(p2pReceiver, filter)
         try {
+            logEvent("INFO", "Starting Wi-Fi Direct discovery")
             manager.discoverPeers(activeChannel, object : WifiP2pManager.ActionListener {
-                override fun onSuccess() { status.text = "Searching nearby Wi-Fi Direct devices…" }
-                override fun onFailure(reason: Int) { status.text = "Search failed (code $reason). Check Wi-Fi and permissions." }
+                override fun onSuccess() { logEvent("INFO", "Discovery request accepted"); status.text = "Searching nearby Wi-Fi Direct devices…" }
+                override fun onFailure(reason: Int) { logEvent("ERROR", "Discovery failed: code=$reason"); status.text = "Search failed (code $reason). Check Wi-Fi and permissions." }
             })
         } catch (e: Exception) { status.text = "Discovery error: " + (e.message ?: e.javaClass.simpleName) }
     }
@@ -222,6 +261,7 @@ class MainActivity : Activity() {
         val manager = wifiP2pManager ?: return
         val activeChannel = channel ?: return
         closeSocket()
+        logEvent("INFO", "Connect requested for peer suffix=\${device.deviceAddress.takeLast(5)}")
         selectedPeer = device.deviceAddress
         selectedLabel.text = "Requesting connection to " + (device.deviceName ?: "phone") + "…"
         status.text = "Asking Android to connect…"
@@ -245,10 +285,13 @@ class MainActivity : Activity() {
         io.execute {
             try {
                 closeSocket()
+                logEvent("INFO", "Starting TCP server on port 8988")
                 val server = ServerSocket(8988)
                 serverSocket = server
                 runOnUiThread { status.text = "Wi-Fi connected · waiting for message link…" }
+                logEvent("INFO", "TCP server waiting for client")
                 val socket = server.accept()
+                logEvent("INFO", "TCP client accepted")
                 if (isClosing) { socket.close(); return@execute }
                 attachSocket(socket)
             } catch (e: Exception) {
@@ -262,12 +305,14 @@ class MainActivity : Activity() {
             status.text = "Wi-Fi connected, but peer address is unavailable."
             return
         }
+        logEvent("INFO", "TCP client connecting to group owner")
         io.execute {
             var lastError: Exception? = null
             repeat(8) {
                 try {
                     val socket = Socket()
                     socket.connect(InetSocketAddress(host, 8988), 3500)
+                    logEvent("INFO", "TCP client connected")
                     attachSocket(socket)
                     return@execute
                 } catch (e: Exception) {
@@ -280,6 +325,7 @@ class MainActivity : Activity() {
     }
 
     private fun attachSocket(socket: Socket) {
+        logEvent("INFO", "Attaching socket; connected=\${socket.isConnected}")
         activeSocket?.close()
         activeSocket = socket
         val writer = PrintWriter(socket.getOutputStream(), true)
@@ -316,6 +362,7 @@ class MainActivity : Activity() {
                             val remoteId = packet.optString("nodeId")
                             val remoteKey = packet.optString("publicKey")
                             if (remoteId.isNotBlank() && remoteKey.isNotBlank()) {
+                                logEvent("INFO", "Peer hello received: node=\${remoteId.take(8)}")
                                 peerPublicKeys[remoteId] = remoteKey
                                 activePeerNodeId = remoteId
                                 val fingerprint = crypto?.fingerprint(remoteKey) ?: "unavailable"
@@ -327,6 +374,7 @@ class MainActivity : Activity() {
                             }
                         }
                         "mesh_packet" -> {
+                            logEvent("INFO", "Mesh packet received")
                             val mesh = MeshPacket.fromJson(packet.getJSONObject("packet").toString())
                             if (!mesh.isExpired()) {
                                 if (mesh.destinationId == nodeId) {
@@ -413,6 +461,7 @@ class MainActivity : Activity() {
                 payload = encrypted
             )
             store.acceptOnce(mesh)
+            logEvent("INFO", "Sending encrypted packet to peer=\${recipient.take(8)}")
             sendPacketOverSocket(mesh, writer)
             appendMessage("You", body)
             composer.text.clear()
@@ -452,6 +501,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        logEvent("INFO", "Activity destroying")
         isClosing = true
         try { receiver?.let { unregisterReceiver(it) } } catch (_: Exception) { }
         closeSocket()
