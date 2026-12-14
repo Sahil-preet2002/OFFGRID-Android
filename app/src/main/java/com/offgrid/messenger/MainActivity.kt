@@ -14,16 +14,26 @@ import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
 import android.widget.*
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.io.PrintWriter
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.util.UUID
+import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
     private val ink = Color.rgb(18, 18, 18)
     private val muted = Color.rgb(115, 115, 115)
     private val line = Color.rgb(232, 232, 232)
+    private val io = Executors.newFixedThreadPool(3)
     private lateinit var store: RelayStore
     private lateinit var router: MeshRouter
     private lateinit var nodeId: String
     private lateinit var deviceList: LinearLayout
+    private lateinit var messageLog: LinearLayout
     private lateinit var selectedLabel: TextView
     private lateinit var composer: EditText
     private lateinit var status: TextView
@@ -32,6 +42,10 @@ class MainActivity : Activity() {
     private var receiver: BroadcastReceiver? = null
     private val peers = linkedMapOf<String, WifiP2pDevice>()
     private var selectedPeer: String? = null
+    @Volatile private var activeSocket: Socket? = null
+    @Volatile private var socketWriter: PrintWriter? = null
+    @Volatile private var serverSocket: ServerSocket? = null
+    @Volatile private var isClosing = false
 
     private val peerListListener = WifiP2pManager.PeerListListener { list ->
         peers.clear()
@@ -42,15 +56,20 @@ class MainActivity : Activity() {
 
     private val connectionListener = WifiP2pManager.ConnectionInfoListener { info ->
         if (info.groupFormed) {
-            status.text = if (info.isGroupOwner) "Connected · hosting local mesh link"
-                else "Connected · joined local mesh link"
+            runOnUiThread {
+                status.text = if (info.isGroupOwner) "Connected · starting direct message link…"
+                    else "Connected · joining direct message link…"
+            }
+            if (info.isGroupOwner) startSocketServer()
+            else connectSocketClient(info.groupOwnerAddress?.hostAddress)
+        } else {
+            closeSocket()
+            runOnUiThread { status.text = "Not connected · select a nearby device to connect." }
         }
     }
 
     private fun hasNearbyPermission(): Boolean =
-        requiredPermissions().all {
-            checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED
-        }
+        requiredPermissions().all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
 
     private val p2pReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -95,11 +114,8 @@ class MainActivity : Activity() {
             }
         router = MeshRouter(nodeId, store)
         buildUi()
-        try {
-            startDiscoveryWhenAllowed()
-        } catch (e: Exception) {
-            status.text = "Discovery error: " + (e.message ?: e.javaClass.simpleName)
-        }
+        try { startDiscoveryWhenAllowed() }
+        catch (e: Exception) { status.text = "Discovery error: " + (e.message ?: e.javaClass.simpleName) }
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
@@ -126,6 +142,11 @@ class MainActivity : Activity() {
         root.addView(deviceList)
         selectedLabel = label("Select a nearby device to start", 13f, muted)
         root.addView(selectedLabel.apply { setPadding(0, dp(22), 0, dp(8)) })
+        messageLog = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = ScrollView(this).apply {
+            addView(messageLog)
+        }
+        root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         composer = EditText(this).apply {
             hint = "Write a message"
             setTextColor(ink); setHintTextColor(muted); textSize = 16f
@@ -135,16 +156,13 @@ class MainActivity : Activity() {
                 setColor(Color.rgb(247,247,247)); cornerRadius = dp(12).toFloat()
             }
         }
-        root.addView(composer, LinearLayout.LayoutParams(-1, dp(94)))
+        root.addView(composer, LinearLayout.LayoutParams(-1, dp(78)))
         val send = Button(this).apply {
             text = "Send"; isAllCaps = false; setTextColor(Color.WHITE)
             backgroundTintList = android.content.res.ColorStateList.valueOf(ink)
             setOnClickListener { sendMessage() }
         }
         root.addView(send, LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(10) })
-        root.addView(label("Wi-Fi Direct discovery. Direct message transport and multi-hop relay are being built.", 11f, muted).apply {
-            setPadding(0, dp(20), 0, 0)
-        })
         setContentView(root)
     }
 
@@ -167,15 +185,10 @@ class MainActivity : Activity() {
     private fun startDiscovery() {
         wifiP2pManager = getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
         val manager = wifiP2pManager
-        if (manager == null) {
-            status.text = "Wi-Fi Direct is not available on this phone."
-            return
-        }
+        if (manager == null) { status.text = "Wi-Fi Direct is not available on this phone."; return }
         channel = manager.initialize(this, mainLooper, null)
-        if (channel == null) {
-            status.text = "Wi-Fi Direct could not initialize on this phone."
-            return
-        }
+        val activeChannel = channel
+        if (activeChannel == null) { status.text = "Wi-Fi Direct could not initialize."; return }
         val filter = IntentFilter().apply {
             addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION)
             addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION)
@@ -186,71 +199,170 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(p2pReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
         else registerReceiver(p2pReceiver, filter)
         try {
-            manager.discoverPeers(channel, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() { status.text = "Searching nearby Wi-Fi Direct devices…" }
-            override fun onFailure(reason: Int) {
-                status.text = "Wi-Fi Direct search failed (code $reason). Check Wi-Fi and permissions."
-            }
+            manager.discoverPeers(activeChannel, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() { status.text = "Searching nearby Wi-Fi Direct devices…" }
+                override fun onFailure(reason: Int) { status.text = "Search failed (code $reason). Check Wi-Fi and permissions." }
             })
-        } catch (e: SecurityException) {
-            status.text = "Permission error: " + (e.message ?: "Nearby Wi-Fi permission denied")
-        } catch (e: Exception) {
-            status.text = "Discovery error: " + (e.message ?: e.javaClass.simpleName)
-        }
+        } catch (e: Exception) { status.text = "Discovery error: " + (e.message ?: e.javaClass.simpleName) }
     }
 
     @Suppress("MissingPermission")
     private fun connectTo(device: WifiP2pDevice) {
-        val config = WifiP2pConfig().apply { deviceAddress = device.deviceAddress }
-        wifiP2pManager?.connect(channel, config, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() { status.text = "Connecting to " + device.deviceName + "…" }
-            override fun onFailure(reason: Int) { status.text = "Connection failed (code $reason)." }
+        val manager = wifiP2pManager ?: return
+        val activeChannel = channel ?: return
+        closeSocket()
+        selectedPeer = device.deviceAddress
+        selectedLabel.text = "Requesting connection to " + (device.deviceName ?: "phone") + "…"
+        status.text = "Asking Android to connect…"
+        try {
+            val config = WifiP2pConfig().apply {
+                deviceAddress = device.deviceAddress
+                groupOwnerIntent = 0
+            }
+            manager.connect(activeChannel, config, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    runOnUiThread { status.text = "Connection request accepted · waiting for peer…" }
+                }
+                override fun onFailure(reason: Int) {
+                    runOnUiThread { status.text = "Connection request failed (code $reason)." }
+                }
+            })
+        } catch (e: Exception) { status.text = "Connect error: " + (e.message ?: e.javaClass.simpleName) }
+    }
+
+    private fun startSocketServer() {
+        io.execute {
+            try {
+                closeSocket()
+                val server = ServerSocket(8988)
+                serverSocket = server
+                runOnUiThread { status.text = "Wi-Fi connected · waiting for message link…" }
+                val socket = server.accept()
+                if (isClosing) { socket.close(); return@execute }
+                attachSocket(socket)
+            } catch (e: Exception) {
+                if (!isClosing) runOnUiThread { status.text = "Message link server failed: " + (e.message ?: e.javaClass.simpleName) }
+            }
+        }
+    }
+
+    private fun connectSocketClient(host: String?) {
+        if (host.isNullOrBlank()) {
+            status.text = "Wi-Fi connected, but peer address is unavailable."
+            return
+        }
+        io.execute {
+            var lastError: Exception? = null
+            repeat(8) {
+                try {
+                    val socket = Socket()
+                    socket.connect(InetSocketAddress(host, 8988), 3500)
+                    attachSocket(socket)
+                    return@execute
+                } catch (e: Exception) {
+                    lastError = e
+                    try { Thread.sleep(700) } catch (_: InterruptedException) { return@execute }
+                }
+            }
+            runOnUiThread { status.text = "Wi-Fi connected, message link failed: " + (lastError?.message ?: "connection timeout") }
+        }
+    }
+
+    private fun attachSocket(socket: Socket) {
+        activeSocket?.close()
+        activeSocket = socket
+        val writer = PrintWriter(socket.getOutputStream(), true)
+        socketWriter = writer
+        runOnUiThread { status.text = "Connected · direct messages ready" }
+        io.execute {
+            try {
+                val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
+                while (!isClosing && socket.isConnected && !socket.isClosed) {
+                    val line = reader.readLine() ?: break
+                    val packet = JSONObject(line)
+                    if (packet.optString("type") == "message") {
+                        val from = packet.optString("from", "Nearby phone")
+                        val body = packet.optString("body")
+                        runOnUiThread { appendMessage(from, body) }
+                    }
+                }
+            } catch (e: Exception) {
+                if (!isClosing) runOnUiThread { status.text = "Message link disconnected." }
+            } finally {
+                try { socket.close() } catch (_: Exception) { }
+                if (activeSocket === socket) {
+                    activeSocket = null
+                    socketWriter = null
+                }
+            }
+        }
+    }
+
+    private fun appendMessage(from: String, body: String) {
+        messageLog.addView(label("$from: $body", 14f, ink).apply {
+            setPadding(dp(8), dp(8), dp(8), dp(8))
         })
+    }
+
+    private fun sendMessage() {
+        val body = composer.text.toString().trim()
+        if (body.isBlank()) return
+        val writer = socketWriter
+        if (writer == null || activeSocket?.isConnected != true || activeSocket?.isClosed != false) {
+            Toast.makeText(this, "Pehle dono phones ka direct connection complete hone do.", Toast.LENGTH_LONG).show()
+            return
+        }
+        try {
+            val json = JSONObject().apply {
+                put("type", "message")
+                put("from", nodeId)
+                put("body", body)
+                put("sentAt", System.currentTimeMillis())
+            }
+            writer.println(json.toString())
+            if (writer.checkError()) throw IllegalStateException("Socket write failed")
+            appendMessage("You", body)
+            composer.text.clear()
+        } catch (e: Exception) {
+            status.text = "Send failed: " + (e.message ?: e.javaClass.simpleName)
+        }
+    }
+
+    private fun closeSocket() {
+        try { activeSocket?.close() } catch (_: Exception) { }
+        activeSocket = null
+        socketWriter = null
+        try { serverSocket?.close() } catch (_: Exception) { }
+        serverSocket = null
     }
 
     private fun renderPeers() {
         deviceList.removeAllViews()
         if (peers.isEmpty()) {
-            deviceList.addView(label("No nearby devices found yet", 14f, muted).apply {
-                setPadding(0, dp(10), 0, dp(10))
-            })
+            deviceList.addView(label("No nearby devices found yet", 14f, muted).apply { setPadding(0, dp(10), 0, dp(10)) })
             return
         }
-        peers.keys.forEach { id ->
+        peers.values.forEach { device ->
+            val id = device.deviceAddress
             val item = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                 setPadding(0, dp(12), 0, dp(12))
-                setOnClickListener {
-                    selectedPeer = id
-                    selectedLabel.text = "Connecting to " + (peers[id]?.deviceName ?: id)
-                    peers[id]?.let { connectTo(it) }
-                    renderPeers()
-                }
+                setOnClickListener { connectTo(device); renderPeers() }
             }
-            val name = label((peers[id]?.deviceName?.takeIf { it.isNotBlank() } ?: "Nearby phone") + " · " + id.takeLast(5), 15f, ink, id == selectedPeer)
-            item.addView(name, LinearLayout.LayoutParams(0, -2, 1f))
+            item.addView(label((device.deviceName?.takeIf { it.isNotBlank() } ?: "Nearby phone") + " · " + id.takeLast(5), 15f, ink, id == selectedPeer),
+                LinearLayout.LayoutParams(0, -2, 1f))
             item.addView(label(if (id == selectedPeer) "SELECTED" else "NEARBY", 10f, muted, true))
             deviceList.addView(item)
-            val divider = android.view.View(this).apply { setBackgroundColor(line) }
-            deviceList.addView(divider, LinearLayout.LayoutParams(-1, dp(1)))
+            deviceList.addView(android.view.View(this).apply { setBackgroundColor(line) },
+                LinearLayout.LayoutParams(-1, dp(1)))
         }
     }
 
-    private fun sendMessage() {
-        val target = selectedPeer
-        val body = composer.text.toString().trim()
-        if (target == null || body.isBlank()) {
-            Toast.makeText(this, "Pehle nearby device select karo aur message likho.", Toast.LENGTH_SHORT).show()
-            return
-        }
-        router.createMessage(target, body)
-        composer.text.clear()
-        Toast.makeText(this, "Saved to relay queue. Wi-Fi Direct message socket is next.", Toast.LENGTH_LONG).show()
-    }
-
-    @Suppress("MissingPermission")
     override fun onDestroy() {
+        isClosing = true
         try { receiver?.let { unregisterReceiver(it) } } catch (_: Exception) { }
+        closeSocket()
+        io.shutdownNow()
         store.close()
         super.onDestroy()
     }
