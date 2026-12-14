@@ -1,23 +1,23 @@
 # OFFGRID Android
 
-An early Android prototype for an offline-first messaging project.
+An early Android prototype for offline-first messaging.
 
-## Current build
+## Current milestone: Bluetooth direct-chat prototype
 
-Version 0.1.0 is a UI/build-validation milestone. It lets you add and clear test messages locally on one device.
+This milestone is designed for two Android phones to exchange text over Bluetooth Classic RFCOMM without mobile data or Wi-Fi internet. For this first test, pair the phones in Android Settings > Bluetooth first. On one phone tap **Start receiving**; on the other select the paired phone and tap **Connect**.
 
-**Important:** this version does not yet transmit messages between phones. Bluetooth/Wi-Fi Direct discovery, encrypted peer transport, persistent storage, multi-hop relaying, and delivery acknowledgements are future milestones. Do not rely on this prototype for emergencies.
+This is a direct one-to-one test only. It does not yet include multi-hop relaying, background delivery, message history, end-to-end encryption, or guaranteed emergency delivery. Do not rely on it for emergencies; use local emergency services.
 
 ## Build
 
-GitHub Actions builds a debug APK on every push to `main`. Open the repository's **Actions** tab, select the latest successful Android debug build, and download the `offgrid-debug-apk` artifact.
+A GitHub Actions workflow builds a debug APK on pushes to `main` and manual runs. In the repository, open **Actions**, choose **Android APK**, then download the `OFFGRID-debug-apk` artifact from a successful run.
 
 ## Roadmap
 
-1. Verify installation and basic UI on Android.
-2. Implement nearby peer discovery and direct offline text transfer.
-3. Add durable message storage, message IDs, deduplication, TTL, and acknowledgements.
-4. Add opt-in store-and-forward relaying and encryption.
-5. Test across different Android devices and radio conditions.
+1. Build and install the direct Bluetooth prototype.
+2. Test two-phone sending and receiving on different Android versions.
+3. Add persistent message storage, IDs, deduplication, acknowledgements, and encryption.
+4. Add opt-in store-and-forward relay with hop limits and expiry.
+5. Test battery use, range, privacy, and reliability in real conditions.
 
-Nearby range and delivery are not guaranteed; relay delivery depends on phones encountering one another.
+Bluetooth range varies by device and environment. A chain of phones does not create guaranteed or instant nationwide coverage; delivery depends on relay phones being available and encountering one another.
