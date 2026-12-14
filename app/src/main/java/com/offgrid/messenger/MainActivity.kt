@@ -67,7 +67,7 @@ class MainActivity : Activity() {
     private fun field(hintText: String): EditText = EditText(this).apply {
         hint = hintText; setHintTextColor(muted); setTextColor(white); textSize = 15f
         background = rounded(panel2, 13); setPadding(dp(14), dp(12), dp(14), dp(12))
-        minHeight = dp(50); singleLine = true
+        minHeight = dp(50); maxLines = 1
     }
 
     private fun buildUi() {
