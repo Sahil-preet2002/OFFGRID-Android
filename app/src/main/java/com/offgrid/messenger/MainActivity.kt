@@ -2,16 +2,14 @@ package com.offgrid.messenger
 
 import android.Manifest
 import android.app.Activity
-import android.bluetooth.BluetoothAdapter
-import android.bluetooth.BluetoothManager
-import android.bluetooth.le.*
+import android.net.wifi.aware.*
+import android.os.Handler
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
-import android.os.ParcelUuid
 import android.view.Gravity
 import android.widget.*
 import java.util.UUID
@@ -20,7 +18,6 @@ class MainActivity : Activity() {
     private val ink = Color.rgb(18, 18, 18)
     private val muted = Color.rgb(115, 115, 115)
     private val line = Color.rgb(232, 232, 232)
-    private val serviceId = ParcelUuid(UUID.fromString("8f3a1000-7d2b-4c9a-9a10-0ff61d000001"))
     private lateinit var store: RelayStore
     private lateinit var router: MeshRouter
     private lateinit var nodeId: String
@@ -28,28 +25,45 @@ class MainActivity : Activity() {
     private lateinit var selectedLabel: TextView
     private lateinit var composer: EditText
     private lateinit var status: TextView
-    private var scanner: BluetoothLeScanner? = null
-    private var advertiser: BluetoothLeAdvertiser? = null
-    private var advertiseCallback: AdvertiseCallback? = null
-    private var scanning = false
-    private val peers = linkedMapOf<String, String>()
+    private var awareManager: WifiAwareManager? = null
+    private var awareSession: WifiAwareSession? = null
+    private var publishSession: PublishDiscoverySession? = null
+    private var subscribeSession: SubscribeDiscoverySession? = null
+    private val mainHandler = Handler(mainLooper)
+    private val peers = linkedMapOf<String, PeerHandle>()
     private var selectedPeer: String? = null
 
-    private val scanCallback = object : ScanCallback() {
-        override fun onScanResult(callbackType: Int, result: ScanResult) {
-            // Discovery uses the OFFGRID service UUID only. Use the BLE address as
-            // a temporary nearby identifier; do not require service-data payload.
-            val advertised = result.scanRecord?.serviceUuids?.contains(serviceId) == true
-            if (!advertised) return
-            val peerId = result.device.address
-            if (peerId.isBlank()) return
+    private val publishCallback = object : DiscoverySessionCallback() {
+        override fun onPublishStarted(session: PublishDiscoverySession) {
+            publishSession = session
+            runOnUiThread { status.text = "Wi-Fi mesh active · finding nearby phones…" }
+        }
+        override fun onSessionConfigFailed() {
+            runOnUiThread { status.text = "Wi-Fi Aware publish failed. Check Wi-Fi and device support." }
+        }
+    }
+
+    private val subscribeCallback = object : DiscoverySessionCallback() {
+        override fun onSubscribeStarted(session: SubscribeDiscoverySession) {
+            subscribeSession = session
+            runOnUiThread { status.text = "Wi-Fi mesh active · scanning nearby phones…" }
+        }
+        override fun onServiceDiscovered(
+            peerHandle: PeerHandle,
+            serviceSpecificInfo: ByteArray?,
+            matchFilter: List<ByteArray>?
+        ) {
+            val peerId = serviceSpecificInfo?.toString(Charsets.UTF_8)?.takeIf { it.isNotBlank() }
+                ?: ("OFFGRID-" + peerHandle.hashCode().toString(16))
+            if (peerId == nodeId) return
             runOnUiThread {
-                peers[peerId] = result.device.address
+                peers[peerId] = peerHandle
                 renderPeers()
+                status.text = "Wi-Fi Aware · " + peers.size + " nearby device(s)"
             }
         }
-        override fun onScanFailed(errorCode: Int) {
-            runOnUiThread { status.text = "Nearby scan unavailable ($errorCode)" }
+        override fun onSessionConfigFailed() {
+            runOnUiThread { status.text = "Wi-Fi Aware scan failed. Try toggling Wi-Fi." }
         }
     }
 
@@ -105,85 +119,70 @@ class MainActivity : Activity() {
             setOnClickListener { sendMessage() }
         }
         root.addView(send, LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(10) })
-        root.addView(label("This build discovers nearby OFFGRID phones. Message radio transfer and background relay are still being built.", 11f, muted).apply {
+        root.addView(label("Wi-Fi Aware discovery prototype. Message transfer and background mesh relay are still being built.", 11f, muted).apply {
             setPadding(0, dp(20), 0, 0)
         })
         setContentView(root)
     }
 
     private fun requiredPermissions(): Array<String> =
-        if (Build.VERSION.SDK_INT >= 31) arrayOf(
-            Manifest.permission.BLUETOOTH_SCAN,
-            Manifest.permission.BLUETOOTH_CONNECT,
-            Manifest.permission.BLUETOOTH_ADVERTISE
-        ) else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
+        else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
 
     private fun startDiscoveryWhenAllowed() {
         val missing = requiredPermissions().filter {
             checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
         }
-        if (missing.isNotEmpty()) {
-            requestPermissions(missing.toTypedArray(), 41)
-        } else startDiscovery()
+        if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 41)
+        else startDiscovery()
     }
 
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 41 && grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) {
+        if (requestCode == 41 && grantResults.isNotEmpty() &&
+            grantResults.all { it == PackageManager.PERMISSION_GRANTED }) {
             startDiscovery()
-        } else status.text = "Bluetooth permission is needed for nearby discovery."
+        } else status.text = "Nearby Wi-Fi permission is required."
     }
 
     @Suppress("MissingPermission")
     private fun startDiscovery() {
-        val manager = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-        val adapter = manager.adapter
-        if (adapter == null || !adapter.isEnabled) {
-            status.text = "Turn on Bluetooth to find nearby devices."
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_AWARE)) {
+            status.text = "This phone does not support Wi-Fi Aware. Bluetooth is not used."
             return
         }
-        scanner = adapter.bluetoothLeScanner
-        advertiser = adapter.bluetoothLeAdvertiser
-        if (scanner == null || advertiser == null) {
-            status.text = "BLE scanning/advertising is not supported on this phone."
+        awareManager = getSystemService(Context.WIFI_AWARE_SERVICE) as? WifiAwareManager
+        val manager = awareManager
+        if (manager == null || !manager.isAvailable) {
+            status.text = "Wi-Fi Aware is unavailable. Turn on Wi-Fi and check device support."
             return
         }
-        // Minimal legacy advertisement: only the OFFGRID service UUID.
-        // Avoid service data / scan response because some phone chipsets reject
-        // the combined payload with ADVERTISE_FAILED_DATA_TOO_LARGE (error 1).
-        val advertiseData = AdvertiseData.Builder()
-            .addServiceUuid(serviceId)
-            .setIncludeDeviceName(false)
-            .build()
-        val scanResponse = AdvertiseData.Builder()
-            .setIncludeDeviceName(false)
-            .build()
-        val settings = AdvertiseSettings.Builder()
-            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
-            .setConnectable(true)
-            .build()
-        advertiseCallback = object : AdvertiseCallback() {
-            override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
-                runOnUiThread { status.text = "Searching nearby OFFGRID phones…" }
-            }
-            override fun onStartFailure(errorCode: Int) {
-                runOnUiThread {
-                    status.text = when (errorCode) {
-                        ADVERTISE_FAILED_DATA_TOO_LARGE -> "Nearby announcement too large. Please update OFFGRID."
-                        ADVERTISE_FAILED_TOO_MANY_ADVERTISERS -> "Bluetooth is busy. Try again in a moment."
-                        ADVERTISE_FAILED_ALREADY_STARTED -> "Nearby announcement is already active."
-                        ADVERTISE_FAILED_FEATURE_UNSUPPORTED -> "BLE advertising is not supported on this phone."
-                        else -> "Could not announce this device ($errorCode)."
-                    }
+        try {
+            manager.attach(object : AttachCallback() {
+                override fun onAttached(session: WifiAwareSession) {
+                    awareSession = session
+                    val info = nodeId.toByteArray(Charsets.UTF_8)
+                    val publishConfig = PublishConfig.Builder()
+                        .setServiceName("offgrid-mesh-v1")
+                        .setServiceSpecificInfo(info)
+                        .build()
+                    val subscribeConfig = SubscribeConfig.Builder()
+                        .setServiceName("offgrid-mesh-v1")
+                        .build()
+                    session.publish(publishConfig, publishCallback, mainHandler)
+                    session.subscribe(subscribeConfig, subscribeCallback, mainHandler)
                 }
-            }
+                override fun onAttachFailed() {
+                    runOnUiThread { status.text = "Could not start Wi-Fi Aware. Check Wi-Fi and permissions." }
+                }
+            }, mainHandler)
+        } catch (e: Exception) {
+            status.text = "Wi-Fi Aware could not start: " + e.javaClass.simpleName
         }
-        advertiser?.startAdvertising(settings, advertiseData, scanResponse, advertiseCallback)
-        val filter = ScanFilter.Builder().setServiceUuid(serviceId).build()
-        scanner?.startScan(listOf(filter), ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), scanCallback)
-        scanning = true
-        status.text = "Searching nearby OFFGRID phones…"
     }
 
     private fun renderPeers() {
@@ -227,8 +226,9 @@ class MainActivity : Activity() {
 
     @Suppress("MissingPermission")
     override fun onDestroy() {
-        if (scanning) scanner?.stopScan(scanCallback)
-        advertiseCallback?.let { advertiser?.stopAdvertising(it) }
+        publishSession?.close()
+        subscribeSession?.close()
+        awareSession?.close()
         store.close()
         super.onDestroy()
     }
