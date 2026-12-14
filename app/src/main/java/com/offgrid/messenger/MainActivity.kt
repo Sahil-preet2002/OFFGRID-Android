@@ -48,6 +48,7 @@ class MainActivity : Activity() {
     private var receiver: BroadcastReceiver? = null
     private val peers = linkedMapOf<String, WifiP2pDevice>()
     private var selectedPeer: String? = null
+    @Volatile private var connectionRequestPending = false
     @Volatile private var activeSocket: Socket? = null
     @Volatile private var socketWriter: PrintWriter? = null
     @Volatile private var serverSocket: ServerSocket? = null
@@ -89,6 +90,7 @@ class MainActivity : Activity() {
                 when (intent.action) {
                     WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION -> {
                         val state = intent.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1)
+                        logEvent("INFO", "Wi-Fi P2P radio state=$state")
                         status.text = if (state == WifiP2pManager.WIFI_P2P_STATE_ENABLED)
                             "Wi-Fi Direct ready · searching…" else "Turn on Wi-Fi to find nearby phones."
                     }
@@ -98,6 +100,7 @@ class MainActivity : Activity() {
                         manager.requestPeers(activeChannel, peerListListener)
                     }
                     WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
+                        logEvent("INFO", "Wi-Fi P2P connection-change broadcast received")
                         val manager = wifiP2pManager ?: return
                         val activeChannel = channel ?: return
                         manager.requestConnectionInfo(activeChannel, connectionListener)
@@ -260,6 +263,11 @@ class MainActivity : Activity() {
     private fun connectTo(device: WifiP2pDevice) {
         val manager = wifiP2pManager ?: return
         val activeChannel = channel ?: return
+        if (connectionRequestPending) {
+            logEvent("INFO", "Connect ignored: a connection request is already pending")
+            return
+        }
+        connectionRequestPending = true
         closeSocket()
         logEvent("INFO", "Connect requested for peer suffix=${device.deviceAddress.takeLast(5)}")
         selectedPeer = device.deviceAddress
@@ -272,13 +280,20 @@ class MainActivity : Activity() {
             }
             manager.connect(activeChannel, config, object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
+                    logEvent("INFO", "Android accepted Wi-Fi Direct connect request")
                     runOnUiThread { status.text = "Connection request accepted · waiting for peer…" }
                 }
                 override fun onFailure(reason: Int) {
+                    connectionRequestPending = false
+                    logEvent("ERROR", "Wi-Fi Direct connect request failed: code=$reason")
                     runOnUiThread { status.text = "Connection request failed (code $reason)." }
                 }
             })
-        } catch (e: Exception) { status.text = "Connect error: " + (e.message ?: e.javaClass.simpleName) }
+        } catch (e: Exception) {
+            connectionRequestPending = false
+            logEvent("ERROR", "Connect exception: ${e.message ?: e.javaClass.simpleName}")
+            status.text = "Connect error: " + (e.message ?: e.javaClass.simpleName)
+        }
     }
 
     private fun startSocketServer() {
