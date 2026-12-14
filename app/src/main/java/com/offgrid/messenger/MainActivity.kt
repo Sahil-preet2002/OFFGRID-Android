@@ -63,6 +63,7 @@ class MainActivity : Activity() {
     }
 
     private val connectionListener = WifiP2pManager.ConnectionInfoListener { info ->
+        connectionRequestPending = false
         logEvent("INFO", "P2P state: groupFormed=${info.groupFormed}, groupOwner=${info.isGroupOwner}")
         if (info.groupFormed) {
             runOnUiThread {
