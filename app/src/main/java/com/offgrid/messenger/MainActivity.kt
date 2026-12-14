@@ -205,7 +205,7 @@ class MainActivity : Activity() {
 
     private fun logEvent(level: String, message: String) {
         val safeMessage = message.replace("\n", " ").take(240)
-        val entry = "\${java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US).format(java.util.Date())} [$level] $safeMessage"
+        val entry = "${java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US).format(java.util.Date())} [$level] $safeMessage"
         diagnosticLines.addLast(entry)
         while (diagnosticLines.size > 160) diagnosticLines.pollFirst()
         if (::diagnosticsText.isInitialized) runOnUiThread {
