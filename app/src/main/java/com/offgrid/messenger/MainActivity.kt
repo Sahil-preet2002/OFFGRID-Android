@@ -1,32 +1,53 @@
 package com.offgrid.messenger
 
+import android.Manifest
 import android.app.Activity
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
+import android.bluetooth.le.*
+import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
+import android.os.ParcelUuid
 import android.view.Gravity
-import android.widget.Button
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
-import android.widget.Toast
+import android.widget.*
 import java.util.UUID
 
 class MainActivity : Activity() {
-    private val bg = Color.rgb(8, 15, 27)
-    private val panel = Color.rgb(18, 29, 46)
-    private val panel2 = Color.rgb(24, 39, 59)
-    private val mint = Color.rgb(67, 224, 170)
-    private val white = Color.rgb(238, 245, 250)
-    private val muted = Color.rgb(145, 163, 182)
+    private val ink = Color.rgb(18, 18, 18)
+    private val muted = Color.rgb(115, 115, 115)
+    private val line = Color.rgb(232, 232, 232)
+    private val serviceId = ParcelUuid(UUID.fromString("8f3a1000-7d2b-4c9a-9a10-0ff61d000001"))
     private lateinit var store: RelayStore
     private lateinit var router: MeshRouter
-    private lateinit var messages: LinearLayout
-    private lateinit var destination: EditText
-    private lateinit var composer: EditText
     private lateinit var nodeId: String
+    private lateinit var deviceList: LinearLayout
+    private lateinit var selectedLabel: TextView
+    private lateinit var composer: EditText
+    private lateinit var status: TextView
+    private var scanner: BluetoothLeScanner? = null
+    private var advertiser: BluetoothLeAdvertiser? = null
+    private var scanning = false
+    private val peers = linkedMapOf<String, String>()
+    private var selectedPeer: String? = null
+
+    private val scanCallback = object : ScanCallback() {
+        override fun onScanResult(callbackType: Int, result: ScanResult) {
+            val bytes = result.scanRecord?.getServiceData(serviceId) ?: return
+            val peerId = bytes.toString(Charsets.UTF_8)
+            if (peerId.isBlank() || peerId == nodeId) return
+            runOnUiThread {
+                peers[peerId] = result.device.address
+                renderPeers()
+            }
+        }
+        override fun onScanFailed(errorCode: Int) {
+            runOnUiThread { status.text = "Nearby scan unavailable ($errorCode)" }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -37,155 +58,157 @@ class MainActivity : Activity() {
             }
         router = MeshRouter(nodeId, store)
         buildUi()
-        refreshMessages()
+        startDiscoveryWhenAllowed()
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
-    private fun rounded(color: Int, radius: Int = 18): GradientDrawable =
-        GradientDrawable().apply { setColor(color); cornerRadius = dp(radius).toFloat() }
-
-    private fun text(value: String, size: Float, color: Int, bold: Boolean = false): TextView =
+    private fun label(value: String, size: Float, color: Int = ink, bold: Boolean = false) =
         TextView(this).apply {
             text = value; textSize = size; setTextColor(color)
             if (bold) setTypeface(typeface, Typeface.BOLD)
         }
 
-    private fun card(): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        background = rounded(panel)
-        setPadding(dp(18), dp(16), dp(18), dp(16))
-    }
-
-    private fun button(label: String, fill: Int, ink: Int = Color.BLACK): Button =
-        Button(this).apply {
-            text = label; textSize = 14f; isAllCaps = false
-            setTextColor(ink); background = rounded(fill, 14)
-            stateListAnimator = null; minimumHeight = dp(48)
-            setPadding(dp(16), 0, dp(16), 0)
-        }
-
-    private fun field(hintText: String): EditText = EditText(this).apply {
-        hint = hintText; setHintTextColor(muted); setTextColor(white); textSize = 15f
-        background = rounded(panel2, 13); setPadding(dp(14), dp(12), dp(14), dp(12))
-        minHeight = dp(50); maxLines = 1
-    }
-
     private fun buildUi() {
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(bg) }
-        val scroll = ScrollView(this).apply { isFillViewport = true }
-        val content = LinearLayout(this).apply {
+        val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(24), dp(20), dp(28))
+            setBackgroundColor(Color.WHITE)
+            setPadding(dp(22), dp(28), dp(22), dp(18))
         }
-        val top = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; orientation = LinearLayout.HORIZONTAL }
-        val logo = TextView(this).apply {
-            text = "O"; textSize = 25f; gravity = Gravity.CENTER; setTextColor(bg)
-            typeface = Typeface.DEFAULT_BOLD; background = rounded(mint, 15)
+        root.addView(label("OFFGRID", 28f, ink, true))
+        root.addView(label("Private messages. No internet required.", 13f, muted).apply {
+            setPadding(0, dp(3), 0, dp(24))
+        })
+        root.addView(label("NEARBY DEVICES", 11f, muted, true))
+        status = label("Starting nearby discovery…", 13f, muted)
+        root.addView(status.apply { setPadding(0, dp(8), 0, dp(10)) })
+        deviceList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(deviceList)
+        selectedLabel = label("Select a nearby device to start", 13f, muted)
+        root.addView(selectedLabel.apply { setPadding(0, dp(22), 0, dp(8)) })
+        composer = EditText(this).apply {
+            hint = "Write a message"
+            setTextColor(ink); setHintTextColor(muted); textSize = 16f
+            maxLines = 3
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(Color.rgb(247,247,247)); cornerRadius = dp(12).toFloat()
+            }
         }
-        top.addView(logo, LinearLayout.LayoutParams(dp(48), dp(48)))
-        val brand = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, 0, 0) }
-        brand.addView(text("OFFGRID", 23f, white, true))
-        brand.addView(text("MESSAGES WITHOUT BORDERS", 10f, muted, true))
-        top.addView(brand, LinearLayout.LayoutParams(0, -2, 1f))
-        top.addView(text("●  MESH CORE", 10f, mint, true).apply {
-            background = rounded(Color.rgb(17, 54, 52), 20); setPadding(dp(11), dp(8), dp(11), dp(8))
-        })
-        content.addView(top)
-
-        val hero = card().apply {
-            background = rounded(Color.rgb(17, 48, 53), 22)
-            setPadding(dp(19), dp(19), dp(19), dp(18))
+        root.addView(composer, LinearLayout.LayoutParams(-1, dp(94)))
+        val send = Button(this).apply {
+            text = "Send"; isAllCaps = false; setTextColor(Color.WHITE)
+            backgroundTintList = android.content.res.ColorStateList.valueOf(ink)
+            setOnClickListener { sendMessage() }
         }
-        hero.addView(text("Your messages can travel.", 21f, white, true))
-        hero.addView(text("Phones become relay points. A message can move from A → B → C when devices meet.", 13f, Color.rgb(180, 215, 210)).apply {
-            setPadding(0, dp(7), 0, dp(15))
+        root.addView(send, LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(10) })
+        root.addView(label("This build discovers nearby OFFGRID phones. Message radio transfer and background relay are still being built.", 11f, muted).apply {
+            setPadding(0, dp(20), 0, 0)
         })
-        val nodeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        nodeRow.addView(text("THIS DEVICE", 10f, Color.rgb(180, 215, 210), true))
-        nodeRow.addView(text("  •  $nodeId", 12f, mint, true))
-        hero.addView(nodeRow)
-        content.addView(hero, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(22) })
-
-        val network = card()
-        network.addView(text("NETWORK STATUS", 11f, muted, true))
-        val statusRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        val state = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        state.addView(text("0 relay links", 19f, white, true))
-        state.addView(text("Radio transport is not connected yet", 12f, muted).apply { setPadding(0, dp(4), 0, 0) })
-        statusRow.addView(state, LinearLayout.LayoutParams(0, -2, 1f))
-        statusRow.addView(text("OFFLINE", 10f, mint, true).apply {
-            background = rounded(Color.rgb(17, 54, 52), 20); setPadding(dp(12), dp(8), dp(12), dp(8))
-        })
-        network.addView(statusRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
-        content.addView(network, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(13) })
-
-        val compose = card()
-        compose.addView(text("NEW MESSAGE", 11f, muted, true))
-        destination = field("Destination node ID")
-        compose.addView(destination, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
-        composer = field("Write a message…")
-        compose.addView(composer, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(9) })
-        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        val send = button("Queue message  →", mint)
-        send.setOnClickListener { queueMessage(false) }
-        actions.addView(send, LinearLayout.LayoutParams(0, dp(50), 1f))
-        val sos = button("SOS", Color.rgb(112, 42, 55), Color.WHITE)
-        sos.setOnClickListener { queueMessage(true) }
-        actions.addView(sos, LinearLayout.LayoutParams(dp(84), dp(50)).apply { leftMargin = dp(9) })
-        compose.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
-        content.addView(compose, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(13) })
-
-        val titleRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        titleRow.addView(text("MESSAGE ACTIVITY", 12f, white, true), LinearLayout.LayoutParams(0, -2, 1f))
-        titleRow.addView(text("Stored on this phone", 11f, muted))
-        content.addView(titleRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(23); bottomMargin = dp(10) })
-        messages = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        content.addView(messages)
-        content.addView(text("Privacy-first by design • Relay phones forward packets, not conversations.", 11f, muted).apply {
-            gravity = Gravity.CENTER; setPadding(dp(8), dp(22), dp(8), 0)
-        })
-        scroll.addView(content)
-        root.addView(scroll)
         setContentView(root)
     }
 
-    private fun queueMessage(isSos: Boolean) {
-        val body = if (isSos) "SOS: I need assistance. Please relay this message." else composer.text.toString().trim()
-        val target = if (isSos) "SOS-BROADCAST" else destination.text.toString().trim()
-        if (body.isBlank() || target.isBlank()) {
-            Toast.makeText(this, "Destination aur message likho.", Toast.LENGTH_SHORT).show()
+    private fun requiredPermissions(): Array<String> =
+        if (Build.VERSION.SDK_INT >= 31) arrayOf(
+            Manifest.permission.BLUETOOTH_SCAN,
+            Manifest.permission.BLUETOOTH_CONNECT,
+            Manifest.permission.BLUETOOTH_ADVERTISE
+        ) else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+
+    private fun startDiscoveryWhenAllowed() {
+        val missing = requiredPermissions().filter {
+            checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isNotEmpty()) {
+            requestPermissions(missing.toTypedArray(), 41)
+        } else startDiscovery()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 41 && grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) {
+            startDiscovery()
+        } else status.text = "Bluetooth permission is needed for nearby discovery."
+    }
+
+    @Suppress("MissingPermission")
+    private fun startDiscovery() {
+        val manager = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+        val adapter = manager.adapter
+        if (adapter == null || !adapter.isEnabled) {
+            status.text = "Turn on Bluetooth to find nearby devices."
+            return
+        }
+        scanner = adapter.bluetoothLeScanner
+        advertiser = adapter.bluetoothLeAdvertiser
+        if (scanner == null || advertiser == null) {
+            status.text = "BLE scanning/advertising is not supported on this phone."
+            return
+        }
+        val payload = nodeId.toByteArray(Charsets.UTF_8).take(8).toByteArray()
+        val data = AdvertiseData.Builder()
+            .addServiceUuid(serviceId)
+            .addServiceData(serviceId, payload)
+            .setIncludeDeviceName(false)
+            .build()
+        advertiser?.startAdvertising(
+            AdvertiseSettings.Builder().setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+                .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM).setConnectable(true).build(),
+            data,
+            object : AdvertiseCallback() {
+                override fun onStartFailure(errorCode: Int) {
+                    runOnUiThread { status.text = "Could not announce this device ($errorCode)." }
+                }
+            }
+        )
+        val filter = ScanFilter.Builder().setServiceUuid(serviceId).build()
+        scanner?.startScan(listOf(filter), ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), scanCallback)
+        scanning = true
+        status.text = "Searching nearby OFFGRID phones…"
+    }
+
+    private fun renderPeers() {
+        deviceList.removeAllViews()
+        if (peers.isEmpty()) {
+            deviceList.addView(label("No nearby devices found yet", 14f, muted).apply {
+                setPadding(0, dp(10), 0, dp(10))
+            })
+            return
+        }
+        peers.keys.forEach { id ->
+            val item = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(12), 0, dp(12))
+                setOnClickListener {
+                    selectedPeer = id
+                    selectedLabel.text = "Message to $id"
+                    renderPeers()
+                }
+            }
+            val name = label("OFFGRID · $id", 15f, ink, id == selectedPeer)
+            item.addView(name, LinearLayout.LayoutParams(0, -2, 1f))
+            item.addView(label(if (id == selectedPeer) "SELECTED" else "NEARBY", 10f, muted, true))
+            deviceList.addView(item)
+            val divider = android.view.View(this).apply { setBackgroundColor(line) }
+            deviceList.addView(divider, LinearLayout.LayoutParams(-1, dp(1)))
+        }
+    }
+
+    private fun sendMessage() {
+        val target = selectedPeer
+        val body = composer.text.toString().trim()
+        if (target == null || body.isBlank()) {
+            Toast.makeText(this, "Pehle nearby device select karo aur message likho.", Toast.LENGTH_SHORT).show()
             return
         }
         router.createMessage(target, body)
         composer.text.clear()
-        refreshMessages()
-        Toast.makeText(this, "Saved in offline queue. Nearby radio relay is not active yet.", Toast.LENGTH_LONG).show()
+        Toast.makeText(this, "Saved locally. Live message transfer is not connected yet.", Toast.LENGTH_LONG).show()
     }
 
-    private fun refreshMessages() {
-        if (!::messages.isInitialized) return
-        messages.removeAllViews()
-        val items = store.recent()
-        if (items.isEmpty()) {
-            val empty = card()
-            empty.addView(text("No messages yet", 16f, white, true))
-            empty.addView(text("Your offline message queue will appear here.", 12f, muted).apply { setPadding(0, dp(5), 0, 0) })
-            messages.addView(empty)
-            return
-        }
-        items.forEach { item ->
-            val bubble = card().apply { background = rounded(panel2, 16) }
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-            row.addView(text("TO  ${item.destination}", 10f, mint, true), LinearLayout.LayoutParams(0, -2, 1f))
-            row.addView(text(item.status, 9f, muted, true))
-            bubble.addView(row)
-            bubble.addView(text(item.body, 14f, white).apply { setPadding(0, dp(9), 0, dp(5)) })
-            bubble.addView(text("Queued locally  •  ${item.id.take(8)}", 10f, muted))
-            messages.addView(bubble, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(9) })
-        }
-    }
-
+    @Suppress("MissingPermission")
     override fun onDestroy() {
+        if (scanning) scanner?.stopScan(scanCallback)
+        advertiser?.stopAdvertising(object : AdvertiseCallback() {})
         store.close()
         super.onDestroy()
     }
