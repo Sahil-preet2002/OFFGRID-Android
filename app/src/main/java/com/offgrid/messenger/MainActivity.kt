@@ -37,9 +37,12 @@ class MainActivity : Activity() {
 
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
-            val bytes = result.scanRecord?.getServiceData(serviceId) ?: return
-            val peerId = bytes.toString(Charsets.UTF_8)
-            if (peerId.isBlank() || peerId == nodeId) return
+            // Discovery uses the OFFGRID service UUID only. Use the BLE address as
+            // a temporary nearby identifier; do not require service-data payload.
+            val advertised = result.scanRecord?.serviceUuids?.contains(serviceId) == true
+            if (!advertised) return
+            val peerId = result.device.address
+            if (peerId.isBlank()) return
             runOnUiThread {
                 peers[peerId] = result.device.address
                 renderPeers()
@@ -145,15 +148,14 @@ class MainActivity : Activity() {
             status.text = "BLE scanning/advertising is not supported on this phone."
             return
         }
-        // Keep the legacy advertisement under BLE's 31-byte limit.
-        // Put the node ID in the scan response instead of duplicating the 128-bit UUID.
-        val payload = nodeId.toByteArray(Charsets.UTF_8).take(8).toByteArray()
+        // Minimal legacy advertisement: only the OFFGRID service UUID.
+        // Avoid service data / scan response because some phone chipsets reject
+        // the combined payload with ADVERTISE_FAILED_DATA_TOO_LARGE (error 1).
         val advertiseData = AdvertiseData.Builder()
             .addServiceUuid(serviceId)
             .setIncludeDeviceName(false)
             .build()
         val scanResponse = AdvertiseData.Builder()
-            .addServiceData(serviceId, payload)
             .setIncludeDeviceName(false)
             .build()
         val settings = AdvertiseSettings.Builder()
