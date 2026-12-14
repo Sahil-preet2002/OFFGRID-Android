@@ -1,218 +1,192 @@
 package com.offgrid.messenger
 
-import android.Manifest
 import android.app.Activity
-import android.bluetooth.BluetoothAdapter
-import android.bluetooth.BluetoothServerSocket
-import android.bluetooth.BluetoothSocket
-import android.content.pm.PackageManager
-import android.os.Build
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
-import android.view.ViewGroup
+import android.view.Gravity
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import java.io.BufferedReader
-import java.io.InputStreamReader
 import java.util.UUID
-import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
-    private val serviceName = "OFFGRID"
-    private val serviceUuid: UUID = UUID.fromString("a8f3b7d2-5c41-4d91-9e26-8f7c1a2b3c40")
-    private val adapter: BluetoothAdapter? by lazy { BluetoothAdapter.getDefaultAdapter() }
-    @Volatile private var socket: BluetoothSocket? = null
-    @Volatile private var serverSocket: BluetoothServerSocket? = null
-    private lateinit var logView: TextView
-    private lateinit var deviceList: LinearLayout
-    private lateinit var input: EditText
+    private val bg = Color.rgb(8, 15, 27)
+    private val panel = Color.rgb(18, 29, 46)
+    private val panel2 = Color.rgb(24, 39, 59)
+    private val mint = Color.rgb(67, 224, 170)
+    private val white = Color.rgb(238, 245, 250)
+    private val muted = Color.rgb(145, 163, 182)
+    private lateinit var store: RelayStore
+    private lateinit var router: MeshRouter
+    private lateinit var messages: LinearLayout
+    private lateinit var destination: EditText
+    private lateinit var composer: EditText
+    private lateinit var nodeId: String
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        buildScreen()
-        if (Build.VERSION.SDK_INT >= 31 &&
-            checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), 41)
-        } else {
-            refreshPairedDevices()
-        }
+        store = RelayStore(this)
+        nodeId = getSharedPreferences("offgrid", MODE_PRIVATE).getString("node_id", null)
+            ?: UUID.randomUUID().toString().take(8).also {
+                getSharedPreferences("offgrid", MODE_PRIVATE).edit().putString("node_id", it).apply()
+            }
+        router = MeshRouter(nodeId, store)
+        buildUi()
+        refreshMessages()
     }
 
-    private fun buildScreen() {
-        val root = LinearLayout(this).apply {
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    private fun rounded(color: Int, radius: Int = 18): GradientDrawable =
+        GradientDrawable().apply { setColor(color); cornerRadius = dp(radius).toFloat() }
+
+    private fun text(value: String, size: Float, color: Int, bold: Boolean = false): TextView =
+        TextView(this).apply {
+            text = value; textSize = size; setTextColor(color)
+            if (bold) setTypeface(typeface, Typeface.BOLD)
+        }
+
+    private fun card(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = rounded(panel)
+        setPadding(dp(18), dp(16), dp(18), dp(16))
+    }
+
+    private fun button(label: String, fill: Int, ink: Int = Color.BLACK): Button =
+        Button(this).apply {
+            text = label; textSize = 14f; isAllCaps = false
+            setTextColor(ink); background = rounded(fill, 14)
+            stateListAnimator = null; minimumHeight = dp(48)
+            setPadding(dp(16), 0, dp(16), 0)
+        }
+
+    private fun field(hintText: String): EditText = EditText(this).apply {
+        hint = hintText; setHintTextColor(muted); setTextColor(white); textSize = 15f
+        background = rounded(panel2, 13); setPadding(dp(14), dp(12), dp(14), dp(12))
+        minHeight = dp(50); singleLine = true
+    }
+
+    private fun buildUi() {
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(bg) }
+        val scroll = ScrollView(this).apply { isFillViewport = true }
+        val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(24, 24, 24, 24)
+            setPadding(dp(20), dp(24), dp(20), dp(28))
         }
-        val heading = TextView(this).apply {
-            text = "OFFGRID"
-            textSize = 28f
+        val top = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; orientation = LinearLayout.HORIZONTAL }
+        val logo = TextView(this).apply {
+            text = "O"; textSize = 25f; gravity = Gravity.CENTER; setTextColor(bg)
+            typeface = Typeface.DEFAULT_BOLD; background = rounded(mint, 15)
         }
-        val subtitle = TextView(this).apply {
-            text = "Bluetooth direct-message test • No internet required"
-            textSize = 14f
+        top.addView(logo, LinearLayout.LayoutParams(dp(48), dp(48)))
+        val brand = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, 0, 0) }
+        brand.addView(text("OFFGRID", 23f, white, true))
+        brand.addView(text("MESSAGES WITHOUT BORDERS", 10f, muted, true))
+        top.addView(brand, LinearLayout.LayoutParams(0, -2, 1f))
+        top.addView(text("●  MESH CORE", 10f, mint, true).apply {
+            background = rounded(Color.rgb(17, 54, 52), 20); setPadding(dp(11), dp(8), dp(11), dp(8))
+        })
+        content.addView(top)
+
+        val hero = card().apply {
+            background = rounded(Color.rgb(17, 48, 53), 22)
+            setPadding(dp(19), dp(19), dp(19), dp(18))
         }
-        val receiveButton = Button(this).apply {
-            text = "Start receiving"
-            setOnClickListener { startReceiving() }
-        }
-        val refreshButton = Button(this).apply {
-            text = "Refresh paired phones"
-            setOnClickListener { refreshPairedDevices() }
-        }
-        deviceList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val scroll = ScrollView(this).apply { addView(deviceList) }
-        logView = TextView(this).apply {
-            text = "Pair both phones in Android Bluetooth settings first.\n"
-            textSize = 15f
-            setPadding(0, 12, 0, 12)
-        }
-        val logScroll = ScrollView(this).apply { addView(logView) }
-        input = EditText(this).apply { hint = "Write a message" }
-        val sendButton = Button(this).apply {
-            text = "Send"
-            setOnClickListener { sendMessage() }
-        }
-        root.addView(heading)
-        root.addView(subtitle)
-        root.addView(receiveButton)
-        root.addView(refreshButton)
-        root.addView(TextView(this).apply { text = "Paired phones:"; textSize = 18f })
-        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-        root.addView(TextView(this).apply { text = "Chat:"; textSize = 18f })
-        root.addView(logScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 2f))
-        root.addView(input)
-        root.addView(sendButton)
+        hero.addView(text("Your messages can travel.", 21f, white, true))
+        hero.addView(text("Phones become relay points. A message can move from A → B → C when devices meet.", 13f, Color.rgb(180, 215, 210)).apply {
+            setPadding(0, dp(7), 0, dp(15))
+        })
+        val nodeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        nodeRow.addView(text("THIS DEVICE", 10f, Color.rgb(180, 215, 210), true))
+        nodeRow.addView(text("  •  $nodeId", 12f, mint, true))
+        hero.addView(nodeRow)
+        content.addView(hero, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(22) })
+
+        val network = card()
+        network.addView(text("NETWORK STATUS", 11f, muted, true))
+        val statusRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val state = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        state.addView(text("0 relay links", 19f, white, true))
+        state.addView(text("Radio transport is not connected yet", 12f, muted).apply { setPadding(0, dp(4), 0, 0) })
+        statusRow.addView(state, LinearLayout.LayoutParams(0, -2, 1f))
+        statusRow.addView(text("OFFLINE", 10f, mint, true).apply {
+            background = rounded(Color.rgb(17, 54, 52), 20); setPadding(dp(12), dp(8), dp(12), dp(8))
+        })
+        network.addView(statusRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+        content.addView(network, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(13) })
+
+        val compose = card()
+        compose.addView(text("NEW MESSAGE", 11f, muted, true))
+        destination = field("Destination node ID")
+        compose.addView(destination, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+        composer = field("Write a message…")
+        compose.addView(composer, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(9) })
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val send = button("Queue message  →", mint)
+        send.setOnClickListener { queueMessage(false) }
+        actions.addView(send, LinearLayout.LayoutParams(0, dp(50), 1f))
+        val sos = button("SOS", Color.rgb(112, 42, 55), Color.WHITE)
+        sos.setOnClickListener { queueMessage(true) }
+        actions.addView(sos, LinearLayout.LayoutParams(dp(84), dp(50)).apply { leftMargin = dp(9) })
+        compose.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+        content.addView(compose, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(13) })
+
+        val titleRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        titleRow.addView(text("MESSAGE ACTIVITY", 12f, white, true), LinearLayout.LayoutParams(0, -2, 1f))
+        titleRow.addView(text("Stored on this phone", 11f, muted))
+        content.addView(titleRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(23); bottomMargin = dp(10) })
+        messages = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(messages)
+        content.addView(text("Privacy-first by design • Relay phones forward packets, not conversations.", 11f, muted).apply {
+            gravity = Gravity.CENTER; setPadding(dp(8), dp(22), dp(8), 0)
+        })
+        scroll.addView(content)
+        root.addView(scroll)
         setContentView(root)
     }
 
-    private fun hasConnectPermission(): Boolean =
-        Build.VERSION.SDK_INT < 31 ||
-            checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
-
-    private fun refreshPairedDevices() {
-        if (!hasConnectPermission()) return
-        val bluetooth = adapter
-        if (bluetooth == null) {
-            note("This phone does not support Bluetooth.")
+    private fun queueMessage(isSos: Boolean) {
+        val body = if (isSos) "SOS: I need assistance. Please relay this message." else composer.text.toString().trim()
+        val target = if (isSos) "SOS-BROADCAST" else destination.text.toString().trim()
+        if (body.isBlank() || target.isBlank()) {
+            Toast.makeText(this, "Destination aur message likho.", Toast.LENGTH_SHORT).show()
             return
         }
-        if (!bluetooth.isEnabled) {
-            note("Turn Bluetooth on in Android Settings, then refresh.")
+        router.createMessage(target, body)
+        composer.text.clear()
+        refreshMessages()
+        Toast.makeText(this, "Saved in offline queue. Nearby radio relay is not active yet.", Toast.LENGTH_LONG).show()
+    }
+
+    private fun refreshMessages() {
+        if (!::messages.isInitialized) return
+        messages.removeAllViews()
+        val items = store.recent()
+        if (items.isEmpty()) {
+            val empty = card()
+            empty.addView(text("No messages yet", 16f, white, true))
+            empty.addView(text("Your offline message queue will appear here.", 12f, muted).apply { setPadding(0, dp(5), 0, 0) })
+            messages.addView(empty)
             return
         }
-        deviceList.removeAllViews()
-        val devices = try { bluetooth.bondedDevices } catch (_: SecurityException) { emptySet() }
-        if (devices.isEmpty()) {
-            deviceList.addView(TextView(this).apply { text = "No paired phones yet. Pair another phone in Android Settings." })
+        items.forEach { item ->
+            val bubble = card().apply { background = rounded(panel2, 16) }
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+            row.addView(text("TO  ${item.destination}", 10f, mint, true), LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(text(item.status, 9f, muted, true))
+            bubble.addView(row)
+            bubble.addView(text(item.body, 14f, white).apply { setPadding(0, dp(9), 0, dp(5)) })
+            bubble.addView(text("Queued locally  •  ${item.id.take(8)}", 10f, muted))
+            messages.addView(bubble, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(9) })
         }
-        devices.forEach { device ->
-            val label = try { "${device.name ?: "Unknown device"}  •  ${device.address}" } catch (_: SecurityException) { "Paired device" }
-            deviceList.addView(Button(this).apply {
-                text = "Connect: $label"
-                setOnClickListener { connectTo(device) }
-            })
-        }
-    }
-
-    private fun startReceiving() {
-        if (!hasConnectPermission()) {
-            note("Allow Nearby devices permission first.")
-            return
-        }
-        val bluetooth = adapter
-        if (bluetooth == null || !bluetooth.isEnabled) {
-            note("Turn Bluetooth on first.")
-            return
-        }
-        thread(name = "offgrid-bt-server") {
-            try {
-                serverSocket?.close()
-                serverSocket = bluetooth.listenUsingRfcommWithServiceRecord(serviceName, serviceUuid)
-                runOnUiThread { note("Waiting for a paired phone to connect…") }
-                val accepted = serverSocket!!.accept()
-                serverSocket?.close()
-                socket = accepted
-                runOnUiThread { note("Connected to ${accepted.remoteDevice.name ?: "phone"}") }
-                readMessages(accepted)
-            } catch (e: Exception) {
-                runOnUiThread { note("Receiver stopped: ${e.message ?: "connection error"}") }
-            }
-        }
-    }
-
-    private fun connectTo(device: android.bluetooth.BluetoothDevice) {
-        if (!hasConnectPermission()) return
-        thread(name = "offgrid-bt-client") {
-            try {
-                adapter?.cancelDiscovery()
-                val candidate = device.createRfcommSocketToServiceRecord(serviceUuid)
-                candidate.connect()
-                socket = candidate
-                runOnUiThread { note("Connected to ${device.name ?: "phone"}") }
-                readMessages(candidate)
-            } catch (e: Exception) {
-                runOnUiThread { note("Could not connect: ${e.message ?: "check pairing and receiver"}") }
-            }
-        }
-    }
-
-    private fun readMessages(activeSocket: BluetoothSocket) {
-        try {
-            val reader = BufferedReader(InputStreamReader(activeSocket.inputStream))
-            while (true) {
-                val line = reader.readLine() ?: break
-                runOnUiThread { note("Other phone: $line") }
-            }
-        } catch (e: Exception) {
-            runOnUiThread { note("Connection ended.") }
-        } finally {
-            if (socket === activeSocket) socket = null
-            try { activeSocket.close() } catch (_: Exception) { }
-        }
-    }
-
-    private fun sendMessage() {
-        val message = input.text.toString().trim()
-        if (message.isEmpty()) return
-        val activeSocket = socket
-        if (activeSocket == null || !activeSocket.isConnected) {
-            note("Not connected. Start receiving or connect to a paired phone.")
-            return
-        }
-        thread(name = "offgrid-bt-send") {
-            try {
-                activeSocket.outputStream.write((message.replace("\\n", " ") + "\n").toByteArray(Charsets.UTF_8))
-                activeSocket.outputStream.flush()
-                runOnUiThread {
-                    note("You: $message")
-                    input.text.clear()
-                }
-            } catch (e: Exception) {
-                runOnUiThread { note("Send failed: ${e.message ?: "connection lost"}") }
-            }
-        }
-    }
-
-    private fun note(message: String) {
-        logView.append("$message\n")
     }
 
     override fun onDestroy() {
-        try { socket?.close() } catch (_: Exception) { }
-        try { serverSocket?.close() } catch (_: Exception) { }
+        store.close()
         super.onDestroy()
-    }
-
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 41 && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-            refreshPairedDevices()
-        } else if (requestCode == 41) {
-            note("Nearby devices permission is required for Bluetooth chat.")
-        }
     }
 }
