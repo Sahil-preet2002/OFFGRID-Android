@@ -50,23 +50,41 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun hasNearbyPermission(): Boolean =
+        requiredPermissions().all {
+            checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED
+        }
+
     private val p2pReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            when (intent.action) {
-                WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION -> {
-                    val state = intent.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1)
-                    status.text = if (state == WifiP2pManager.WIFI_P2P_STATE_ENABLED)
-                        "Wi-Fi Direct ready · searching…" else "Turn on Wi-Fi to find nearby phones."
-                }
-                WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> {
-                    if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
-                        Build.VERSION.SDK_INT >= 33) {
-                        wifiP2pManager?.requestPeers(channel, peerListListener)
+            if (!hasNearbyPermission()) {
+                status.text = "Nearby Wi-Fi permission is required."
+                return
+            }
+            try {
+                when (intent.action) {
+                    WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION -> {
+                        val state = intent.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1)
+                        status.text = if (state == WifiP2pManager.WIFI_P2P_STATE_ENABLED)
+                            "Wi-Fi Direct ready · searching…" else "Turn on Wi-Fi to find nearby phones."
+                    }
+                    WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> {
+                        val manager = wifiP2pManager ?: return
+                        val activeChannel = channel ?: return
+                        manager.requestPeers(activeChannel, peerListListener)
+                    }
+                    WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
+                        val manager = wifiP2pManager ?: return
+                        val activeChannel = channel ?: return
+                        manager.requestConnectionInfo(activeChannel, connectionListener)
                     }
                 }
-                WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
-                    wifiP2pManager?.requestConnectionInfo(channel, connectionListener)
-                }
+            } catch (e: SecurityException) {
+                status.text = "Nearby Wi-Fi permission is missing. Allow it in App settings."
+            } catch (e: IllegalStateException) {
+                status.text = "Wi-Fi Direct is restarting. Please wait and retry."
+            } catch (e: Exception) {
+                status.text = "Wi-Fi Direct error: " + (e.message ?: e.javaClass.simpleName)
             }
         }
     }
