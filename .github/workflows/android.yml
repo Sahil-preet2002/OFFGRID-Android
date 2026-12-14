@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -25,10 +25,27 @@ jobs:
           gradle-version: '8.9'
       - name: Build debug APK
         run: gradle --no-daemon assembleDebug
-      - name: Upload APK
+      - name: Publish APK as a direct download
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: OFFGRID APK build ${{ github.run_number }}
+          body: |
+            Automated OFFGRID debug APK.
+            Commit: ${{ github.sha }}
+            This is a test build, not a production-signed release.
+          prerelease: true
+          files: app/build/outputs/apk/debug/app-debug.apk
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: OFFGRID-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
+      - name: Add direct APK link to workflow summary
+        run: |
+          echo "## OFFGRID APK" >> "$GITHUB_STEP_SUMMARY"
+          echo "Direct APK: https://github.com/${{ github.repository }}/releases/download/build-${{ github.run_number }}/app-debug.apk" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "This is an automated debug build. Install only on test devices." >> "$GITHUB_STEP_SUMMARY"
