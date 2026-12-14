@@ -54,7 +54,7 @@ class MainActivity : Activity() {
     @Volatile private var isClosing = false
 
     private val peerListListener = WifiP2pManager.PeerListListener { list ->
-        logEvent("INFO", "Peer scan result: \${list.deviceList.size} device(s)")
+        logEvent("INFO", "Peer scan result: ${list.deviceList.size} device(s)")
         peers.clear()
         list.deviceList.forEach { device -> peers[device.deviceAddress] = device }
         renderPeers()
@@ -62,7 +62,7 @@ class MainActivity : Activity() {
     }
 
     private val connectionListener = WifiP2pManager.ConnectionInfoListener { info ->
-        logEvent("INFO", "P2P state: groupFormed=\${info.groupFormed}, groupOwner=\${info.isGroupOwner}")
+        logEvent("INFO", "P2P state: groupFormed=${info.groupFormed}, groupOwner=${info.isGroupOwner}")
         if (info.groupFormed) {
             runOnUiThread {
                 status.text = if (info.isGroupOwner) "Connected · starting direct message link…"
@@ -220,7 +220,7 @@ class MainActivity : Activity() {
 
     private fun startDiscoveryWhenAllowed() {
         val missing = requiredPermissions().filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
-        logEvent("INFO", "Permission check: missing=\${missing.size}")
+        logEvent("INFO", "Permission check: missing=${missing.size}")
         if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 41) else startDiscovery()
     }
 
@@ -261,7 +261,7 @@ class MainActivity : Activity() {
         val manager = wifiP2pManager ?: return
         val activeChannel = channel ?: return
         closeSocket()
-        logEvent("INFO", "Connect requested for peer suffix=\${device.deviceAddress.takeLast(5)}")
+        logEvent("INFO", "Connect requested for peer suffix=${device.deviceAddress.takeLast(5)}")
         selectedPeer = device.deviceAddress
         selectedLabel.text = "Requesting connection to " + (device.deviceName ?: "phone") + "…"
         status.text = "Asking Android to connect…"
@@ -325,7 +325,7 @@ class MainActivity : Activity() {
     }
 
     private fun attachSocket(socket: Socket) {
-        logEvent("INFO", "Attaching socket; connected=\${socket.isConnected}")
+        logEvent("INFO", "Attaching socket; connected=${socket.isConnected}")
         activeSocket?.close()
         activeSocket = socket
         val writer = PrintWriter(socket.getOutputStream(), true)
@@ -362,7 +362,7 @@ class MainActivity : Activity() {
                             val remoteId = packet.optString("nodeId")
                             val remoteKey = packet.optString("publicKey")
                             if (remoteId.isNotBlank() && remoteKey.isNotBlank()) {
-                                logEvent("INFO", "Peer hello received: node=\${remoteId.take(8)}")
+                                logEvent("INFO", "Peer hello received: node=${remoteId.take(8)}")
                                 peerPublicKeys[remoteId] = remoteKey
                                 activePeerNodeId = remoteId
                                 val fingerprint = crypto?.fingerprint(remoteKey) ?: "unavailable"
@@ -461,7 +461,7 @@ class MainActivity : Activity() {
                 payload = encrypted
             )
             store.acceptOnce(mesh)
-            logEvent("INFO", "Sending encrypted packet to peer=\${recipient.take(8)}")
+            logEvent("INFO", "Sending encrypted packet to peer=${recipient.take(8)}")
             sendPacketOverSocket(mesh, writer)
             appendMessage("You", body)
             composer.text.clear()
