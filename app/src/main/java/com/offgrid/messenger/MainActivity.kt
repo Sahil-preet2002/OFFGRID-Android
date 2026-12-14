@@ -49,6 +49,8 @@ class MainActivity : Activity() {
     private val peers = linkedMapOf<String, WifiP2pDevice>()
     private var selectedPeer: String? = null
     @Volatile private var connectionRequestPending = false
+    @Volatile private var socketSetupKey: String? = null
+    @Volatile private var socketSetupInProgress = false
     @Volatile private var activeSocket: Socket? = null
     @Volatile private var socketWriter: PrintWriter? = null
     @Volatile private var serverSocket: ServerSocket? = null
@@ -66,12 +68,28 @@ class MainActivity : Activity() {
         connectionRequestPending = false
         logEvent("INFO", "P2P state: groupFormed=${info.groupFormed}, groupOwner=${info.isGroupOwner}")
         if (info.groupFormed) {
+            val host = info.groupOwnerAddress?.hostAddress
+            val setupKey = if (info.isGroupOwner) "group-owner" else "client:$host"
+            val shouldStart = synchronized(this) {
+                if (socketSetupKey == setupKey &&
+                    (socketSetupInProgress || activeSocket?.isConnected == true && activeSocket?.isClosed == false)) {
+                    false
+                } else {
+                    socketSetupKey = setupKey
+                    socketSetupInProgress = true
+                    true
+                }
+            }
+            if (!shouldStart) {
+                logEvent("INFO", "Repeated P2P callback ignored; socket setup already active")
+                return@ConnectionInfoListener
+            }
             runOnUiThread {
-                status.text = if (info.isGroupOwner) "Connected · starting direct message link…"
-                    else "Connected · joining direct message link…"
+                status.text = if (info.isGroupOwner) "Wi-Fi group ready · opening message link…"
+                    else "Wi-Fi group ready · joining message link…"
             }
             if (info.isGroupOwner) startSocketServer()
-            else connectSocketClient(info.groupOwnerAddress?.hostAddress)
+            else connectSocketClient(host)
         } else {
             closeSocket()
             runOnUiThread { status.text = "Not connected · select a nearby device to connect." }
@@ -300,7 +318,6 @@ class MainActivity : Activity() {
     private fun startSocketServer() {
         io.execute {
             try {
-                closeSocket()
                 logEvent("INFO", "Starting TCP server on port 8988")
                 val server = ServerSocket(8988)
                 serverSocket = server
@@ -311,6 +328,8 @@ class MainActivity : Activity() {
                 if (isClosing) { socket.close(); return@execute }
                 attachSocket(socket)
             } catch (e: Exception) {
+                synchronized(this@MainActivity) { socketSetupInProgress = false; socketSetupKey = null }
+                logEvent("ERROR", "TCP server failed: ${e.message ?: e.javaClass.simpleName}")
                 if (!isClosing) runOnUiThread { status.text = "Message link server failed: " + (e.message ?: e.javaClass.simpleName) }
             }
         }
@@ -336,6 +355,8 @@ class MainActivity : Activity() {
                     try { Thread.sleep(700) } catch (_: InterruptedException) { return@execute }
                 }
             }
+            synchronized(this@MainActivity) { socketSetupInProgress = false; socketSetupKey = null }
+            logEvent("ERROR", "TCP client retries exhausted: ${lastError?.message ?: "connection timeout"}")
             runOnUiThread { status.text = "Wi-Fi connected, message link failed: " + (lastError?.message ?: "connection timeout") }
         }
     }
@@ -343,6 +364,7 @@ class MainActivity : Activity() {
     private fun attachSocket(socket: Socket) {
         logEvent("INFO", "Attaching socket; connected=${socket.isConnected}")
         activeSocket?.close()
+        synchronized(this) { socketSetupInProgress = false }
         activeSocket = socket
         val writer = PrintWriter(socket.getOutputStream(), true)
         socketWriter = writer
@@ -416,6 +438,11 @@ class MainActivity : Activity() {
                 if (activeSocket === socket) {
                     activeSocket = null
                     socketWriter = null
+                    synchronized(this@MainActivity) {
+                        socketSetupInProgress = false
+                        socketSetupKey = null
+                    }
+                    logEvent("WARN", "Active TCP socket closed; connection setup state reset")
                 }
             }
         }
@@ -487,6 +514,10 @@ class MainActivity : Activity() {
     }
 
     private fun closeSocket() {
+        synchronized(this) {
+            socketSetupKey = null
+            socketSetupInProgress = false
+        }
         try { activeSocket?.close() } catch (_: Exception) { }
         activeSocket = null
         socketWriter = null
