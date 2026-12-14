@@ -323,15 +323,23 @@ class MainActivity : Activity() {
                                     status.text = "Encrypted link ready · verify key: $fingerprint"
                                     selectedLabel.text = "Peer: $remoteId · key fingerprint $fingerprint"
                                 }
+                                flushQueuedPackets()
                             }
                         }
-                        "secure_message" -> {
-                            val recipient = packet.optString("to")
-                            if (recipient == nodeId) {
-                                val body = crypto?.decrypt(packet.getJSONObject("envelope"))
-                                if (body != null) {
-                                    val from = packet.optString("from", "Nearby phone")
-                                    runOnUiThread { appendMessage(from, body) }
+                        "mesh_packet" -> {
+                            val mesh = MeshPacket.fromJson(packet.getJSONObject("packet").toString())
+                            if (!mesh.isExpired()) {
+                                if (mesh.destinationId == nodeId) {
+                                    if (store.acceptOnce(mesh)) {
+                                        store.updateStatus(mesh.id, "DELIVERED")
+                                        val body = crypto?.decrypt(JSONObject(mesh.payload))
+                                        if (body != null) {
+                                            runOnUiThread { appendMessage(mesh.originId, body) }
+                                        }
+                                    }
+                                } else {
+                                    val forwarded = mesh.forwardedBy(nodeId)
+                                    if (!forwarded.isExpired()) store.acceptOnce(forwarded)
                                 }
                             }
                         }
@@ -355,6 +363,33 @@ class MainActivity : Activity() {
         })
     }
 
+    private fun sendPacketOverSocket(packet: MeshPacket, writer: PrintWriter) {
+        synchronized(writer) {
+            writer.println(JSONObject().apply {
+                put("type", "mesh_packet")
+                put("packet", JSONObject(packet.toJson()))
+            }.toString())
+            if (writer.checkError()) throw IllegalStateException("Socket write failed")
+        }
+    }
+
+    /** Carry queued encrypted packets when this phone meets another relay peer. */
+    private fun flushQueuedPackets() {
+        val writer = socketWriter ?: return
+        val peerId = activePeerNodeId ?: return
+        io.execute {
+            try {
+                store.queuedPackets().forEach { packet ->
+                    if (!packet.isExpired() && packet.lastHopId != peerId) {
+                        sendPacketOverSocket(packet, writer)
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread { status.text = "Relay transfer issue: " + (e.message ?: e.javaClass.simpleName) }
+            }
+        }
+    }
+
     private fun sendMessage() {
         val body = composer.text.toString().trim()
         if (body.isBlank()) return
@@ -363,7 +398,7 @@ class MainActivity : Activity() {
         val manager = crypto
         val recipientKey = recipient?.let { peerPublicKeys[it] }
         if (writer == null || activeSocket?.isConnected != true || activeSocket?.isClosed != false) {
-            Toast.makeText(this, "Pehle dono phones ka direct connection complete hone do.", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Pehle nearby phone se connection complete hone do.", Toast.LENGTH_LONG).show()
             return
         }
         if (manager == null || recipient == null || recipientKey == null) {
@@ -371,17 +406,14 @@ class MainActivity : Activity() {
             return
         }
         try {
-            val json = JSONObject().apply {
-                put("type", "secure_message")
-                put("from", nodeId)
-                put("to", recipient)
-                put("sentAt", System.currentTimeMillis())
-                put("envelope", manager.encryptFor(recipientKey, body))
-            }
-            synchronized(writer) {
-                writer.println(json.toString())
-                if (writer.checkError()) throw IllegalStateException("Socket write failed")
-            }
+            val encrypted = manager.encryptFor(recipientKey, body).toString()
+            val mesh = MeshPacket(
+                originId = nodeId,
+                destinationId = recipient,
+                payload = encrypted
+            )
+            store.acceptOnce(mesh)
+            sendPacketOverSocket(mesh, writer)
             appendMessage("You", body)
             composer.text.clear()
         } catch (e: Exception) {
