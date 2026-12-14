@@ -30,6 +30,7 @@ class MainActivity : Activity() {
     private lateinit var status: TextView
     private var scanner: BluetoothLeScanner? = null
     private var advertiser: BluetoothLeAdvertiser? = null
+    private var advertiseCallback: AdvertiseCallback? = null
     private var scanning = false
     private val peers = linkedMapOf<String, String>()
     private var selectedPeer: String? = null
@@ -144,22 +145,39 @@ class MainActivity : Activity() {
             status.text = "BLE scanning/advertising is not supported on this phone."
             return
         }
+        // Keep the legacy advertisement under BLE's 31-byte limit.
+        // Put the node ID in the scan response instead of duplicating the 128-bit UUID.
         val payload = nodeId.toByteArray(Charsets.UTF_8).take(8).toByteArray()
-        val data = AdvertiseData.Builder()
+        val advertiseData = AdvertiseData.Builder()
             .addServiceUuid(serviceId)
+            .setIncludeDeviceName(false)
+            .build()
+        val scanResponse = AdvertiseData.Builder()
             .addServiceData(serviceId, payload)
             .setIncludeDeviceName(false)
             .build()
-        advertiser?.startAdvertising(
-            AdvertiseSettings.Builder().setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-                .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM).setConnectable(true).build(),
-            data,
-            object : AdvertiseCallback() {
-                override fun onStartFailure(errorCode: Int) {
-                    runOnUiThread { status.text = "Could not announce this device ($errorCode)." }
+        val settings = AdvertiseSettings.Builder()
+            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
+            .setConnectable(true)
+            .build()
+        advertiseCallback = object : AdvertiseCallback() {
+            override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
+                runOnUiThread { status.text = "Searching nearby OFFGRID phones…" }
+            }
+            override fun onStartFailure(errorCode: Int) {
+                runOnUiThread {
+                    status.text = when (errorCode) {
+                        ADVERTISE_FAILED_DATA_TOO_LARGE -> "Nearby announcement too large. Please update OFFGRID."
+                        ADVERTISE_FAILED_TOO_MANY_ADVERTISERS -> "Bluetooth is busy. Try again in a moment."
+                        ADVERTISE_FAILED_ALREADY_STARTED -> "Nearby announcement is already active."
+                        ADVERTISE_FAILED_FEATURE_UNSUPPORTED -> "BLE advertising is not supported on this phone."
+                        else -> "Could not announce this device ($errorCode)."
+                    }
                 }
             }
-        )
+        }
+        advertiser?.startAdvertising(settings, advertiseData, scanResponse, advertiseCallback)
         val filter = ScanFilter.Builder().setServiceUuid(serviceId).build()
         scanner?.startScan(listOf(filter), ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), scanCallback)
         scanning = true
@@ -208,7 +226,7 @@ class MainActivity : Activity() {
     @Suppress("MissingPermission")
     override fun onDestroy() {
         if (scanning) scanner?.stopScan(scanCallback)
-        advertiser?.stopAdvertising(object : AdvertiseCallback() {})
+        advertiseCallback?.let { advertiser?.stopAdvertising(it) }
         store.close()
         super.onDestroy()
     }
