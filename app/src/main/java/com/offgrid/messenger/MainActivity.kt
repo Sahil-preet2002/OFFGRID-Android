@@ -31,6 +31,9 @@ class MainActivity : Activity() {
     private val io = Executors.newFixedThreadPool(3)
     private lateinit var store: RelayStore
     private lateinit var router: MeshRouter
+    @Volatile private var crypto: CryptoManager? = null
+    private val peerPublicKeys = java.util.concurrent.ConcurrentHashMap<String, String>()
+    @Volatile private var activePeerNodeId: String? = null
     private lateinit var nodeId: String
     private lateinit var deviceList: LinearLayout
     private lateinit var messageLog: LinearLayout
@@ -114,6 +117,14 @@ class MainActivity : Activity() {
             }
         router = MeshRouter(nodeId, store)
         buildUi()
+        io.execute {
+            try {
+                crypto = CryptoManager()
+                runOnUiThread { status.text = "Private identity ready · searching nearby…" }
+            } catch (e: Exception) {
+                runOnUiThread { status.text = "Secure identity error: " + (e.message ?: e.javaClass.simpleName) }
+            }
+        }
         try { startDiscoveryWhenAllowed() }
         catch (e: Exception) { status.text = "Discovery error: " + (e.message ?: e.javaClass.simpleName) }
     }
@@ -273,17 +284,57 @@ class MainActivity : Activity() {
         activeSocket = socket
         val writer = PrintWriter(socket.getOutputStream(), true)
         socketWriter = writer
-        runOnUiThread { status.text = "Connected · direct messages ready" }
+        activePeerNodeId = null
+        io.execute {
+            repeat(40) {
+                val manager = crypto
+                if (manager != null) {
+                    try {
+                        synchronized(writer) {
+                            writer.println(JSONObject().apply {
+                                put("type", "hello")
+                                put("nodeId", nodeId)
+                                put("publicKey", manager.publicKeyBase64())
+                            }.toString())
+                        }
+                    } catch (_: Exception) { }
+                    return@execute
+                }
+                try { Thread.sleep(250) } catch (_: InterruptedException) { return@execute }
+            }
+            runOnUiThread { status.text = "Secure identity is still starting. Reconnect shortly." }
+        }
+        runOnUiThread { status.text = "Connected · exchanging secure identities…" }
         io.execute {
             try {
                 val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
                 while (!isClosing && socket.isConnected && !socket.isClosed) {
                     val line = reader.readLine() ?: break
                     val packet = JSONObject(line)
-                    if (packet.optString("type") == "message") {
-                        val from = packet.optString("from", "Nearby phone")
-                        val body = packet.optString("body")
-                        runOnUiThread { appendMessage(from, body) }
+                    when (packet.optString("type")) {
+                        "hello" -> {
+                            val remoteId = packet.optString("nodeId")
+                            val remoteKey = packet.optString("publicKey")
+                            if (remoteId.isNotBlank() && remoteKey.isNotBlank()) {
+                                peerPublicKeys[remoteId] = remoteKey
+                                activePeerNodeId = remoteId
+                                val fingerprint = crypto?.fingerprint(remoteKey) ?: "unavailable"
+                                runOnUiThread {
+                                    status.text = "Encrypted link ready · verify key: $fingerprint"
+                                    selectedLabel.text = "Peer: $remoteId · key fingerprint $fingerprint"
+                                }
+                            }
+                        }
+                        "secure_message" -> {
+                            val recipient = packet.optString("to")
+                            if (recipient == nodeId) {
+                                val body = crypto?.decrypt(packet.getJSONObject("envelope"))
+                                if (body != null) {
+                                    val from = packet.optString("from", "Nearby phone")
+                                    runOnUiThread { appendMessage(from, body) }
+                                }
+                            }
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -308,23 +359,33 @@ class MainActivity : Activity() {
         val body = composer.text.toString().trim()
         if (body.isBlank()) return
         val writer = socketWriter
+        val recipient = activePeerNodeId
+        val manager = crypto
+        val recipientKey = recipient?.let { peerPublicKeys[it] }
         if (writer == null || activeSocket?.isConnected != true || activeSocket?.isClosed != false) {
             Toast.makeText(this, "Pehle dono phones ka direct connection complete hone do.", Toast.LENGTH_LONG).show()
             return
         }
+        if (manager == null || recipient == null || recipientKey == null) {
+            Toast.makeText(this, "Secure key exchange abhi complete nahi hua. Thoda wait karo.", Toast.LENGTH_LONG).show()
+            return
+        }
         try {
             val json = JSONObject().apply {
-                put("type", "message")
+                put("type", "secure_message")
                 put("from", nodeId)
-                put("body", body)
+                put("to", recipient)
                 put("sentAt", System.currentTimeMillis())
+                put("envelope", manager.encryptFor(recipientKey, body))
             }
-            writer.println(json.toString())
-            if (writer.checkError()) throw IllegalStateException("Socket write failed")
+            synchronized(writer) {
+                writer.println(json.toString())
+                if (writer.checkError()) throw IllegalStateException("Socket write failed")
+            }
             appendMessage("You", body)
             composer.text.clear()
         } catch (e: Exception) {
-            status.text = "Send failed: " + (e.message ?: e.javaClass.simpleName)
+            status.text = "Secure send failed: " + (e.message ?: e.javaClass.simpleName)
         }
     }
 
