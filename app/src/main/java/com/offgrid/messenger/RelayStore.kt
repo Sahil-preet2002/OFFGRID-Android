@@ -44,6 +44,30 @@ class RelayStore(context: Context) : SQLiteOpenHelper(context, "offgrid_mesh.db"
         return result
     }
 
+
+    /** Packets not yet delivered locally; relays can carry these to a later peer. */
+    @Synchronized fun queuedPackets(limit: Int = 100): List<MeshPacket> {
+        val result = mutableListOf<MeshPacket>()
+        readableDatabase.rawQuery(
+            "SELECT id, origin, destination, body, created_at, expires_at, hops, last_hop FROM packets WHERE status='QUEUED' ORDER BY created_at ASC LIMIT ?",
+            arrayOf(limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                result += MeshPacket(
+                    id = c.getString(0),
+                    originId = c.getString(1),
+                    destinationId = c.getString(2),
+                    payload = c.getString(3),
+                    createdAt = c.getLong(4),
+                    expiresAt = c.getLong(5),
+                    hopsRemaining = c.getInt(6),
+                    lastHopId = if (c.isNull(7)) null else c.getString(7)
+                )
+            }
+        }
+        return result
+    }
+
     @Synchronized fun pruneExpired(now: Long = System.currentTimeMillis()) {
         writableDatabase.delete("packets", "expires_at < ?", arrayOf(now.toString()))
     }
