@@ -80,7 +80,11 @@ class MainActivity : Activity() {
             }
         router = MeshRouter(nodeId, store)
         buildUi()
-        startDiscoveryWhenAllowed()
+        try {
+            startDiscoveryWhenAllowed()
+        } catch (e: Exception) {
+            status.text = "Discovery error: " + (e.message ?: e.javaClass.simpleName)
+        }
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
@@ -153,6 +157,10 @@ class MainActivity : Activity() {
             return
         }
         channel = manager.initialize(this, mainLooper, null)
+        if (channel == null) {
+            status.text = "Wi-Fi Direct could not initialize on this phone."
+            return
+        }
         val filter = IntentFilter().apply {
             addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION)
             addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION)
@@ -162,12 +170,18 @@ class MainActivity : Activity() {
         receiver = p2pReceiver
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(p2pReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
         else registerReceiver(p2pReceiver, filter)
-        manager.discoverPeers(channel, object : WifiP2pManager.ActionListener {
+        try {
+            manager.discoverPeers(channel, object : WifiP2pManager.ActionListener {
             override fun onSuccess() { status.text = "Searching nearby Wi-Fi Direct devices…" }
             override fun onFailure(reason: Int) {
                 status.text = "Wi-Fi Direct search failed (code $reason). Check Wi-Fi and permissions."
             }
-        })
+            })
+        } catch (e: SecurityException) {
+            status.text = "Permission error: " + (e.message ?: "Nearby Wi-Fi permission denied")
+        } catch (e: Exception) {
+            status.text = "Discovery error: " + (e.message ?: e.javaClass.simpleName)
+        }
     }
 
     @Suppress("MissingPermission")
