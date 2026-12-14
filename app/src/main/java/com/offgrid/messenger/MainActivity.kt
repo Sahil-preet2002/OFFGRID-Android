@@ -2,7 +2,11 @@ package com.offgrid.messenger
 
 import android.Manifest
 import android.app.Activity
-import android.net.wifi.aware.*
+import android.net.wifi.p2p.*
+import android.content.BroadcastReceiver
+import android.content.Intent
+import android.content.IntentFilter
+import android.net.NetworkInfo
 import android.os.Handler
 import android.content.Context
 import android.content.pm.PackageManager
@@ -25,45 +29,45 @@ class MainActivity : Activity() {
     private lateinit var selectedLabel: TextView
     private lateinit var composer: EditText
     private lateinit var status: TextView
-    private var awareManager: WifiAwareManager? = null
-    private var awareSession: WifiAwareSession? = null
-    private var publishSession: PublishDiscoverySession? = null
-    private var subscribeSession: SubscribeDiscoverySession? = null
+    private var wifiP2pManager: WifiP2pManager? = null
+    private var channel: WifiP2pManager.Channel? = null
+    private var receiver: BroadcastReceiver? = null
+    private val peers = linkedMapOf<String, WifiP2pDevice>()
     private val mainHandler = Handler(mainLooper)
-    private val peers = linkedMapOf<String, PeerHandle>()
     private var selectedPeer: String? = null
 
-    private val publishCallback = object : DiscoverySessionCallback() {
-        override fun onPublishStarted(session: PublishDiscoverySession) {
-            publishSession = session
-            runOnUiThread { status.text = "Wi-Fi mesh active · finding nearby phones…" }
-        }
-        override fun onSessionConfigFailed() {
-            runOnUiThread { status.text = "Wi-Fi Aware publish failed. Check Wi-Fi and device support." }
+    private val peerListListener = WifiP2pManager.PeerListListener { list ->
+        peers.clear()
+        list.deviceList.forEach { device -> peers[device.deviceAddress] = device }
+        renderPeers()
+        status.text = "Wi-Fi Direct · " + peers.size + " nearby device(s)"
+    }
+
+    private val connectionListener = WifiP2pManager.ConnectionInfoListener { info ->
+        if (info.groupFormed) {
+            status.text = if (info.isGroupOwner) "Connected · hosting local mesh link"
+                else "Connected · joined local mesh link"
         }
     }
 
-    private val subscribeCallback = object : DiscoverySessionCallback() {
-        override fun onSubscribeStarted(session: SubscribeDiscoverySession) {
-            subscribeSession = session
-            runOnUiThread { status.text = "Wi-Fi mesh active · scanning nearby phones…" }
-        }
-        override fun onServiceDiscovered(
-            peerHandle: PeerHandle,
-            serviceSpecificInfo: ByteArray?,
-            matchFilter: List<ByteArray>?
-        ) {
-            val peerId = serviceSpecificInfo?.toString(Charsets.UTF_8)?.takeIf { it.isNotBlank() }
-                ?: ("OFFGRID-" + peerHandle.hashCode().toString(16))
-            if (peerId == nodeId) return
-            runOnUiThread {
-                peers[peerId] = peerHandle
-                renderPeers()
-                status.text = "Wi-Fi Aware · " + peers.size + " nearby device(s)"
+    private val p2pReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION -> {
+                    val state = intent.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1)
+                    status.text = if (state == WifiP2pManager.WIFI_P2P_STATE_ENABLED)
+                        "Wi-Fi Direct ready · searching…" else "Turn on Wi-Fi to find nearby phones."
+                }
+                WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> {
+                    if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+                        Build.VERSION.SDK_INT >= 33) {
+                        wifiP2pManager?.requestPeers(channel, peerListListener)
+                    }
+                }
+                WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
+                    wifiP2pManager?.requestConnectionInfo(channel, connectionListener)
+                }
             }
-        }
-        override fun onSessionConfigFailed() {
-            runOnUiThread { status.text = "Wi-Fi Aware scan failed. Try toggling Wi-Fi." }
         }
     }
 
@@ -119,7 +123,7 @@ class MainActivity : Activity() {
             setOnClickListener { sendMessage() }
         }
         root.addView(send, LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(10) })
-        root.addView(label("Wi-Fi Aware discovery prototype. Message transfer and background mesh relay are still being built.", 11f, muted).apply {
+        root.addView(label("Wi-Fi Direct discovery. Direct message transport and multi-hop relay are being built.", 11f, muted).apply {
             setPadding(0, dp(20), 0, 0)
         })
         setContentView(root)
@@ -130,59 +134,49 @@ class MainActivity : Activity() {
         else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
 
     private fun startDiscoveryWhenAllowed() {
-        val missing = requiredPermissions().filter {
-            checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
-        }
-        if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 41)
-        else startDiscovery()
+        val missing = requiredPermissions().filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 41) else startDiscovery()
     }
 
-    override fun onRequestPermissionsResult(
-        requestCode: Int,
-        permissions: Array<out String>,
-        grantResults: IntArray
-    ) {
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 41 && grantResults.isNotEmpty() &&
-            grantResults.all { it == PackageManager.PERMISSION_GRANTED }) {
-            startDiscovery()
-        } else status.text = "Nearby Wi-Fi permission is required."
+        if (requestCode == 41 && grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) startDiscovery()
+        else status.text = "Nearby Wi-Fi permission is required."
     }
 
     @Suppress("MissingPermission")
     private fun startDiscovery() {
-        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_AWARE)) {
-            status.text = "This phone does not support Wi-Fi Aware. Bluetooth is not used."
+        wifiP2pManager = getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
+        val manager = wifiP2pManager
+        if (manager == null) {
+            status.text = "Wi-Fi Direct is not available on this phone."
             return
         }
-        awareManager = getSystemService(Context.WIFI_AWARE_SERVICE) as? WifiAwareManager
-        val manager = awareManager
-        if (manager == null || !manager.isAvailable) {
-            status.text = "Wi-Fi Aware is unavailable. Turn on Wi-Fi and check device support."
-            return
+        channel = manager.initialize(this, mainLooper, null)
+        val filter = IntentFilter().apply {
+            addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION)
+            addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION)
+            addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION)
+            addAction(WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION)
         }
-        try {
-            manager.attach(object : AttachCallback() {
-                override fun onAttached(session: WifiAwareSession) {
-                    awareSession = session
-                    val info = nodeId.toByteArray(Charsets.UTF_8)
-                    val publishConfig = PublishConfig.Builder()
-                        .setServiceName("offgrid-mesh-v1")
-                        .setServiceSpecificInfo(info)
-                        .build()
-                    val subscribeConfig = SubscribeConfig.Builder()
-                        .setServiceName("offgrid-mesh-v1")
-                        .build()
-                    session.publish(publishConfig, publishCallback, mainHandler)
-                    session.subscribe(subscribeConfig, subscribeCallback, mainHandler)
-                }
-                override fun onAttachFailed() {
-                    runOnUiThread { status.text = "Could not start Wi-Fi Aware. Check Wi-Fi and permissions." }
-                }
-            }, mainHandler)
-        } catch (e: Exception) {
-            status.text = "Wi-Fi Aware could not start: " + e.javaClass.simpleName
-        }
+        receiver = p2pReceiver
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(p2pReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        else registerReceiver(p2pReceiver, filter)
+        manager.discoverPeers(channel, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() { status.text = "Searching nearby Wi-Fi Direct devices…" }
+            override fun onFailure(reason: Int) {
+                status.text = "Wi-Fi Direct search failed (code $reason). Check Wi-Fi and permissions."
+            }
+        })
+    }
+
+    @Suppress("MissingPermission")
+    private fun connectTo(device: WifiP2pDevice) {
+        val config = WifiP2pConfig().apply { deviceAddress = device.deviceAddress }
+        wifiP2pManager?.connect(channel, config, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() { status.text = "Connecting to " + device.deviceName + "…" }
+            override fun onFailure(reason: Int) { status.text = "Connection failed (code $reason)." }
+        })
     }
 
     private fun renderPeers() {
@@ -199,11 +193,12 @@ class MainActivity : Activity() {
                 setPadding(0, dp(12), 0, dp(12))
                 setOnClickListener {
                     selectedPeer = id
-                    selectedLabel.text = "Message to $id"
+                    selectedLabel.text = "Connecting to " + (peers[id]?.deviceName ?: id)
+                    peers[id]?.let { connectTo(it) }
                     renderPeers()
                 }
             }
-            val name = label("OFFGRID · $id", 15f, ink, id == selectedPeer)
+            val name = label((peers[id]?.deviceName?.takeIf { it.isNotBlank() } ?: "Nearby phone") + " · " + id.takeLast(5), 15f, ink, id == selectedPeer)
             item.addView(name, LinearLayout.LayoutParams(0, -2, 1f))
             item.addView(label(if (id == selectedPeer) "SELECTED" else "NEARBY", 10f, muted, true))
             deviceList.addView(item)
@@ -221,14 +216,12 @@ class MainActivity : Activity() {
         }
         router.createMessage(target, body)
         composer.text.clear()
-        Toast.makeText(this, "Saved locally. Live message transfer is not connected yet.", Toast.LENGTH_LONG).show()
+        Toast.makeText(this, "Saved to relay queue. Wi-Fi Direct message socket is next.", Toast.LENGTH_LONG).show()
     }
 
     @Suppress("MissingPermission")
     override fun onDestroy() {
-        publishSession?.close()
-        subscribeSession?.close()
-        awareSession?.close()
+        try { receiver?.let { unregisterReceiver(it) } } catch (_: Exception) { }
         store.close()
         super.onDestroy()
     }
