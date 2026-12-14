@@ -6,8 +6,6 @@ import android.net.wifi.p2p.*
 import android.content.BroadcastReceiver
 import android.content.Intent
 import android.content.IntentFilter
-import android.net.NetworkInfo
-import android.os.Handler
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -33,7 +31,6 @@ class MainActivity : Activity() {
     private var channel: WifiP2pManager.Channel? = null
     private var receiver: BroadcastReceiver? = null
     private val peers = linkedMapOf<String, WifiP2pDevice>()
-    private val mainHandler = Handler(mainLooper)
     private var selectedPeer: String? = null
 
     private val peerListListener = WifiP2pManager.PeerListListener { list ->
